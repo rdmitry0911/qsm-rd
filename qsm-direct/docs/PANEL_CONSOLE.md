@@ -87,8 +87,10 @@ touch that moves at once, or frames that arrive together, hardly move its
 pointer. Each frame is written in its own time:
 
 - a touch rests 30 ms before it moves;
-- then a frame every 8 ms, each moving the finger at most 48 units (1.5 mm);
-  a longer way is more frames, not larger ones;
+- then a frame every 8 ms, each moving the finger at most 16 units (0.5 mm);
+  a longer way is more frames, not larger ones. macOS accelerates hard with
+  finger speed: at 48 units a frame VM 104's pointer went about 400 px a
+  frame and swung about its target;
 - the finger stays down while the pointer moves, rests 30 ms before it lifts
   and lifts when idle (300 ms), or near an edge to land again on the side
   with room; the next touch comes at least 120 ms after a lift;
@@ -103,7 +105,10 @@ macOS moves its pointer relatively, with its own acceleration. The worker
 gets the guest's pointer position from the display (Display1 MouseSet: the
 guest's hardware cursor) and moves the finger each frame by 12 % of the
 remaining distance times a gain in surface units per guest pixel, which keeps
-the position's lag of a few frames from overshooting. Over 120 ms windows it
+the position's lag of a few frames from overshooting. A steering finger starts
+at 4 units a frame and speeds up by 2 a frame, and starts slowly again when it
+turns. Within 6 px of the target a step waits three frames for a fresh
+position and then aims at 70 % of the rest. Over 120 ms windows it
 corrects the gain from the finger's net way against the pointer's, so the
 pointer converges on the browser's position whatever the guest's tracking
 speed. A click waits up to 1.5 s for the pointer to arrive.
@@ -115,6 +120,13 @@ while typing), and for the rest of the console when the reported position
 does not move over three windows of real finger travel (the worker logs
 `QSM_DIRECT_CONSOLE_INPUT pointer=open-loop`), so it never pushes the guest's
 pointer away on a position that does not follow.
+
+The pointer's image travels to the page as a CSS cursor. A HiDPI guest's
+images are larger than 64 pixels (VM 104's macOS arrow is 56x80); the worker
+and the bridge take images up to 128 pixels on a side, the largest a browser
+takes for a CSS cursor. Below 2026-12-19 they took 64: a larger image was
+dropped, and with it every movement that referred to it, so the console
+showed no pointer at all.
 
 ## Not covered yet
 

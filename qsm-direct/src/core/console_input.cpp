@@ -132,14 +132,34 @@ std::vector<TimedFrame> TrackpadGestures::tick_toward(std::int32_t target_x, std
                                                       std::int32_t cursor_x, std::int32_t cursor_y) {
     std::vector<TimedFrame> frames;
     const auto ex = target_x - cursor_x, ey = target_y - cursor_y;
-    if (std::abs(ex) <= 1 && std::abs(ey) <= 1) { return frames; }
+    arrived_ = std::abs(ex) <= 1 && std::abs(ey) <= 1;
+    if (arrived_) {
+        settle_ = 0;
+        return frames;
+    }
+    const bool near = std::abs(ex) <= config_.near_pixels && std::abs(ey) <= config_.near_pixels;
+    if (near && settle_ > 0) {
+        --settle_;
+        return frames;
+    }
+    settle_ = near ? config_.settle_frames : 0;
     if (scrolling_) { lift_into(frames); }
     if (count_ == 0U) {
         touch(frames, 1U, static_cast<std::int32_t>(std::lround(ex * gain_)),
               static_cast<std::int32_t>(std::lround(ey * gain_)));
     }
-    const auto share = gain_ * config_.share;
-    move(frames, clamp_step(ex * share, config_.step_units, ex), clamp_step(ey * share, config_.step_units, ey), 1U);
+    const auto share = gain_ * (near ? config_.near_share : config_.share);
+    auto ux = clamp_step(ex * share, config_.step_units, ex);
+    auto uy = clamp_step(ey * share, config_.step_units, ey);
+    // Speed up gently, and start again on a turn.
+    const bool turned = (ux != 0 && last_ux_ != 0 && (ux > 0) != (last_ux_ > 0)) ||
+                        (uy != 0 && last_uy_ != 0 && (uy > 0) != (last_uy_ > 0));
+    ramp_ = (turned || !rested_) ? config_.ramp_start : std::min(config_.step_units, ramp_ + config_.ramp_units);
+    ux = std::clamp(ux, -ramp_, ramp_);
+    uy = std::clamp(uy, -ramp_, ramp_);
+    last_ux_ = ux;
+    last_uy_ = uy;
+    move(frames, ux, uy, 1U);
     return frames;
 }
 

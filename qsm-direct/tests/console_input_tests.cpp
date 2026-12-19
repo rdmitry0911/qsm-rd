@@ -92,8 +92,10 @@ struct SimulatedGuest {
                     finger_travel += travel;
                     finger_dx += dx;
                     finger_dy += dy;
+                    // Pointer speed grows faster than finger speed: on VM 104 a
+                    // finger at 6 units/ms moved the pointer ~6.5 px a unit.
                     const double speed = travel / static_cast<double>(timed.gap.count());
-                    const double accel = 1.0 + std::max(0.0, speed - 1.5) / 3.0;
+                    const double accel = 1.0 + 0.6 * std::pow(speed, 1.5);
                     x = std::clamp(x + dx / units_per_pixel * accel, 0.0, width - 1.0);
                     y = std::clamp(y + dy / units_per_pixel * accel, 0.0, height - 1.0);
                 }
@@ -150,7 +152,7 @@ void test_a_touch_rests_before_it_moves_and_frames_come_in_time() {
     if (first.size() == 2U) {
         CHECK(first[0].frame.count == 1U && first[0].gap == 0ms);    // the touch
         CHECK(first[1].frame.count == 1U && first[1].gap == 30ms);   // its first move, after resting
-        CHECK(first[1].frame.contacts[0].x - first[0].frame.contacts[0].x == gestures.config().step_units);
+        CHECK(first[1].frame.contacts[0].x - first[0].frame.contacts[0].x == gestures.config().ramp_start);
         // The touch landed where the way ahead fits: left of the middle for a way to the right.
         CHECK(first[0].frame.contacts[0].x < gestures.config().width / 2);
     }
@@ -188,7 +190,7 @@ void test_a_finger_near_an_edge_lands_again_with_room() {
     TrackpadGestures probe;
     probe.add_travel(4000, 0);
     std::vector<TimedFrame> all;
-    for (int tick = 0; tick < 400 && probe.travel_pending(); ++tick) {
+    for (int tick = 0; tick < 1200 && probe.travel_pending(); ++tick) {
         const auto frames = probe.tick_travel();
         all.insert(all.end(), frames.begin(), frames.end());
     }
@@ -238,9 +240,9 @@ void test_a_secondary_click_is_the_button_under_two_fingers() {
 void test_a_drag_keeps_its_finger_at_the_edge() {
     TrackpadGestures gestures;
     SimulatedGuest guest;
-    guest.apply(gestures.button(false, true), 48);
+    guest.apply(gestures.button(false, true), 16);
     gestures.add_travel(5000, 0);
-    for (int tick = 0; tick < 400 && gestures.travel_pending(); ++tick) { guest.apply(gestures.tick_travel(), 48); }
+    for (int tick = 0; tick < 1200 && gestures.travel_pending(); ++tick) { guest.apply(gestures.tick_travel(), 16); }
     CHECK(gestures.pressed());
     CHECK(guest.lifts_while_pressed == 0);
     CHECK(guest.last.count == 1U && guest.last.contacts[0].x == gestures.config().width - 1);
@@ -257,8 +259,10 @@ void test_wheel_steps_are_a_two_finger_drag_with_the_content() {
         CHECK(first[1].frame.contacts[0].y < first[0].frame.contacts[0].y);   // fingers up
         CHECK(first[1].frame.contacts[1].y < first[0].frame.contacts[1].y);
     }
-    const auto rest = gestures.tick_scroll();      // 60 units: 48 + 12
-    CHECK(rest.size() == 1U && rest[0].gap == 8ms);
+    for (int frame = 0; frame < 3; ++frame) {      // 60 units: 16 + 16 + 16 + 12
+        const auto rest = gestures.tick_scroll();
+        CHECK(rest.size() == 1U && rest[0].gap == 8ms);
+    }
     CHECK(!gestures.scroll_pending() && gestures.scrolling());
     const auto end = gestures.lift();
     CHECK(end.size() == 1U && end[0].frame.count == 0U && end[0].gap == 30ms && !gestures.scrolling());
@@ -375,8 +379,11 @@ struct LoopbackGuest {
                 const bool one = ids[0] >= 0 && ids[1] < 0;
                 touch_frames = one && ids[0] == last_id ? touch_frames + 1 : (one ? 1 : 0);
                 if (one && touch_frames >= 3) {
-                    x = std::clamp(x + (px[0] - last_x) / units_per_pixel, 0.0, 2879.0);
-                    y = std::clamp(y + (py[0] - last_y) / units_per_pixel, 0.0, 1799.0);
+                    // The simulated guest's acceleration (8 ms frames).
+                    const double travel = std::hypot(px[0] - last_x, py[0] - last_y);
+                    const double accel = 1.0 + 0.6 * std::pow(travel / 8.0, 1.5);
+                    x = std::clamp(x + (px[0] - last_x) / units_per_pixel * accel, 0.0, 2879.0);
+                    y = std::clamp(y + (py[0] - last_y) / units_per_pixel * accel, 0.0, 1799.0);
                     devices->cursor(static_cast<std::int32_t>(std::lround(x)), static_cast<std::int32_t>(std::lround(y)));
                 }
                 last_id = one ? ids[0] : -1;

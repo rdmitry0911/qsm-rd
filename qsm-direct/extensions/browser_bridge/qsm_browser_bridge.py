@@ -227,7 +227,9 @@ SOURCE_CONFIRMED_REFRESH = 16
 MODIFIER_KEYS = frozenset({29, 42, 54, 56, 0x9d, 0xb8, 0xdb, 0xdc})
 MAX_FRAGMENT_BYTES = 256 * 1024
 MAX_ACCESS_UNIT_BYTES = 4 * 1024 * 1024
-MAX_CURSOR_EDGE = 64
+# The worker's max_cursor_edge: a HiDPI guest's pointer (VM 104's macOS arrow is
+# 56x80); 128 is also the largest image a browser takes for a CSS cursor.
+MAX_CURSOR_EDGE = 128
 MAX_CURSOR_BYTES = MAX_CURSOR_EDGE * MAX_CURSOR_EDGE * 4
 VIEWER_CURSOR_SHAPES = 32
 OLD_VIEWER_CURSOR_SHAPES = 4

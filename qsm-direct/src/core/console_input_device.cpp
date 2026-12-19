@@ -383,8 +383,12 @@ void ConsoleInputDevices::servo(Clock::time_point now) {
     }
     const auto frames = gestures_.tick_toward(target_->first, target_->second, x, y);
     if (frames.empty()) {
-        servo_active_ = false;
-        window_open_ = false;
+        if (gestures_.arrived()) {
+            servo_active_ = false;
+            window_open_ = false;
+        } else {
+            written_at_ = Clock::now();  // settling: the next look is a frame later
+        }
         return;
     }
     write_frames(frames);

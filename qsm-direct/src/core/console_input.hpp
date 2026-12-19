@@ -78,8 +78,21 @@ public:
         // Share of the remaining distance one 8 ms frame covers: small, so
         // the pointer position's lag of a few frames does not overshoot.
         double share {0.12};
-        // The most one 8 ms frame moves a finger (48 units: 1.5 mm, a brisk finger).
-        std::int32_t step_units {48};
+        // The most one 8 ms frame moves a finger: 16 units, 0.5 mm (65 mm/s).
+        // macOS accelerates hard with finger speed: at 48 units a frame VM
+        // 104's pointer went 400 px a frame and swung about its target.
+        std::int32_t step_units {16};
+        // A steering finger starts slowly and speeds up by this much a frame,
+        // and starts again slowly when it turns (it went past the target).
+        std::int32_t ramp_start {4};
+        std::int32_t ramp_units {2};
+        // Within this many pixels a step waits `settle_frames` frames for the
+        // pointer position to catch up (it lags a few frames), so the last
+        // pixels do not swing.
+        std::int32_t near_pixels {6};
+        int settle_frames {3};
+        // A settling step aims at most of the rest: it sees a fresh position.
+        double near_share {0.7};
         std::int32_t margin {250};
         std::int32_t scroll_units {60};
         std::int32_t finger_gap {500};
@@ -96,7 +109,8 @@ public:
 
     // One frame toward the target from the pointer's position, both in guest
     // pixels (with the touch first when no finger is down); empty when the
-    // pointer is within a pixel of it.
+    // pointer is within a pixel of it (arrived()) or while a step near the
+    // target settles.
     [[nodiscard]] std::vector<TimedFrame> tick_toward(std::int32_t target_x, std::int32_t target_y,
                                                       std::int32_t cursor_x, std::int32_t cursor_y);
     // Open loop: a browser movement of dx, dy guest pixels to replay ...
@@ -119,6 +133,7 @@ public:
     // is released first.
     [[nodiscard]] std::vector<TimedFrame> lift();
 
+    [[nodiscard]] bool arrived() const noexcept { return arrived_; }
     [[nodiscard]] bool touching() const noexcept { return count_ != 0U; }
     [[nodiscard]] bool scrolling() const noexcept { return scrolling_; }
     [[nodiscard]] bool pressed() const noexcept { return button_; }
@@ -144,6 +159,10 @@ private:
     std::int32_t next_id_ {1};
     double gain_ {};
     double travel_x_ {}, travel_y_ {};
+    std::int32_t ramp_ {};          // the steering step allowed now
+    std::int32_t last_ux_ {}, last_uy_ {};
+    int settle_ {};
+    bool arrived_ {false};
     double scroll_x_ {}, scroll_y_ {};
 };
 

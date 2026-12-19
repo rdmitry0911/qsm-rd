@@ -794,6 +794,32 @@ class BrowserBridgeAsyncTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await bridge.close()
 
+    async def test_a_hidpi_cursor_larger_than_64_pixels_is_published(self) -> None:
+        # VM 104 (macOS on a 2880x1800 panel) defines a 56x80 arrow. Refused,
+        # it made every later movement wait for a definition that never came:
+        # the console showed no pointer at all.
+        with tempfile.TemporaryDirectory(prefix="qsm-browser-cursor.") as directory:
+            bridge = BrowserWebRtcBridge(Path(directory), fps=60)
+            try:
+                video_context, _audio_context = bridge.start_taps()
+                video_path = video_context.removeprefix("unix:")
+                pixels = bytes((0x11, 0x22, 0x33, 0xff) * (56 * 80))
+                shape = CURSOR_HEADER.pack(
+                    CURSOR_VERSION, CURSOR_VISIBLE | CURSOR_HAS_SHAPE, 1, 0x77, 848, 992, 56, 80, 10, 10) + pixels
+                self._send(video_path, 1, 0, PACKET_FIRST | PACKET_END | PACKET_CURSOR, shape)
+                movement = CURSOR_HEADER.pack(CURSOR_VERSION, CURSOR_VISIBLE, 2, 0x77, 1472, 868, 56, 80, 10, 10)
+                self._send(video_path, 2, 0, PACKET_FIRST | PACKET_END | PACKET_CURSOR, movement)
+                deadline = time.monotonic() + 2
+                while (bridge._latest_cursor is None or bridge._latest_cursor.sequence != 2) and \
+                        time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                self.assertIsNotNone(bridge._latest_cursor)
+                self.assertEqual((bridge._latest_cursor.x, bridge._latest_cursor.y,
+                                  bridge._latest_cursor.width, bridge._latest_cursor.height), (1472, 868, 56, 80))
+                bridge.ingress.raise_if_failed()
+            finally:
+                await bridge.close()
+
     # Contract UIINFO-REFUSAL-1, worker record (src/core/ui_info_result.hpp):
     # u8 version 1, u8 result (1 Invalid, 2 Unsupported, 3 Failed),
     # u32 width, u32 height, u8 name length, name, u8 reason length, reason.

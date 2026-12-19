@@ -142,7 +142,9 @@ constexpr std::size_t max_access_unit_bytes = 4U * 1024U * 1024U;
 // default wmem/rmem maximum is 4 MiB, so Linux applies this 2 MiB request
 // without privileged sysctl changes.
 constexpr int media_socket_buffer_bytes = 2 * 1024 * 1024;
-constexpr std::uint16_t max_cursor_edge = 64U;
+// A HiDPI guest's pointer images exceed 64 pixels (VM 104's macOS arrow is
+// 56x80); 128 is also the largest image a browser takes for a CSS cursor.
+constexpr std::uint16_t max_cursor_edge = 128U;
 constexpr std::size_t cursor_wire_header_size = 34U;
 constexpr std::uint8_t cursor_wire_version = 1U;
 constexpr std::uint8_t cursor_visible = 0x01U;
