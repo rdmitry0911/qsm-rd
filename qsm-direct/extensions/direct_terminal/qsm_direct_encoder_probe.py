@@ -1,7 +1,8 @@
 """Choose verified low-latency H.264 and HEVC encoders for QSM Direct.
 
 The QEMU Display1 scanout says nothing about the node which encodes it.  In
-particular, a VirGL guest can run on a node with NVENC, Intel QSV, VA-API, or
+particular, a VirGL guest can run on a node with NVENC, Intel QSV, VA-API, a
+V4L2 memory-to-memory encoder (an ARM laptop's video block, Qualcomm Iris), or
 no usable accelerator at all.  This module therefore makes no PCI/device-name
 inference: it initializes each permitted FFmpeg encoder with the same bounded
 low-latency envelope used by the direct media worker and keeps the first one
@@ -38,6 +39,12 @@ _PROBE_WIDTH = 1410
 _PROBE_HEIGHT = 686
 _GEOMETRY = re.compile(rb"\A([1-9][0-9]{0,4}),([1-9][0-9]{0,4})\s*\Z")
 _PROBE_TIMEOUT_SECONDS = 8.0
+# A V4L2 memory-to-memory encoder answers in milliseconds or not at all: on a
+# node whose encoder does not run (A16's Iris, 2026-12-19) FFmpeg waits for its
+# first packet for ever.  A short bound keeps the first console's offer within
+# its own timeout when both HEVC and H.264 are probed.
+_V4L2_PROBE_TIMEOUT_SECONDS = 3.0
+_VIDEO_NODE = re.compile(r"/dev/video[0-9]{1,4}\Z")
 
 
 class DirectEncoderProbeError(RuntimeError):
@@ -70,6 +77,19 @@ def _usable_render_nodes() -> tuple[str, ...]:
         if stat.S_ISCHR(metadata.st_mode):
             result.append(path)
     return tuple(result)
+
+
+def _video_nodes_exist() -> bool:
+    """A V4L2 video character device exists (a V4L2 encoder can only be one of them)."""
+    for candidate in Path("/dev").glob("video*"):
+        if not _VIDEO_NODE.fullmatch(os.fspath(candidate)):
+            continue
+        try:
+            if stat.S_ISCHR(candidate.stat().st_mode):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _base(ffmpeg: str) -> list[str]:
@@ -107,6 +127,15 @@ def _command(selection: DirectEncoderSelection, *, ffmpeg: str) -> list[str]:
             "-c:v", "h264_vaapi", "-async_depth", "1", "-rc_mode", "CBR",
             "-b:v", "8M", "-maxrate", "8M", "-bufsize", "266666",
             "-g", "2147483647", "-bf", "0", "-aud", "1", "-f", "h264", "pipe:1",
+        ]
+    if selection.encoder in {"h264_v4l2m2m", "hevc_v4l2m2m"}:
+        # FFmpeg finds the memory-to-memory encoder among the video nodes
+        # itself; the worker gives it NV12 and opens it with these controls.
+        return _base(ffmpeg) + [
+            "-vf", "format=nv12", "-c:v", selection.encoder,
+            "-num_output_buffers", "4", "-num_capture_buffers", "4",
+            "-b:v", "8M", "-g", "2147483647", "-bf", "0",
+            "-f", "h264" if selection.encoder.startswith("h264_") else "hevc", "pipe:1",
         ]
     if selection.encoder == "libx264":
         return _base(ffmpeg) + [
@@ -149,10 +178,12 @@ def _command(selection: DirectEncoderSelection, *, ffmpeg: str) -> list[str]:
 
 def _candidates() -> tuple[DirectEncoderSelection, ...]:
     vaapi = tuple(DirectEncoderSelection("h264_vaapi", node) for node in _usable_render_nodes())
+    v4l2 = (DirectEncoderSelection("h264_v4l2m2m"),) if _video_nodes_exist() else ()
     return (
         DirectEncoderSelection("h264_nvenc"),
         DirectEncoderSelection("h264_qsv"),
         *vaapi,
+        *v4l2,
         DirectEncoderSelection("libx264"),
     )
 
@@ -160,10 +191,12 @@ def _candidates() -> tuple[DirectEncoderSelection, ...]:
 def _hevc_candidates() -> tuple[DirectEncoderSelection, ...]:
     """Return hardware-only HEVC candidates in stable preferred order."""
     vaapi = tuple(DirectEncoderSelection("hevc_vaapi", node) for node in _usable_render_nodes())
+    v4l2 = (DirectEncoderSelection("hevc_v4l2m2m"),) if _video_nodes_exist() else ()
     return (
         DirectEncoderSelection("hevc_nvenc"),
         DirectEncoderSelection("hevc_qsv"),
         *vaapi,
+        *v4l2,
     )
 
 
@@ -212,10 +245,12 @@ def _select(*, codec: str, run: Run, which: Which, timeout_seconds: float,
     for selection in candidates:
         command = _command(selection, ffmpeg=ffmpeg)
         name = _candidate_name(selection)
+        limit = (min(timeout_seconds, _V4L2_PROBE_TIMEOUT_SECONDS)
+                 if selection.encoder.endswith("_v4l2m2m") else timeout_seconds)
         try:
             completed = run(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, check=False, timeout=timeout_seconds)
+                stderr=subprocess.PIPE, check=False, timeout=limit)
         except (OSError, subprocess.TimeoutExpired) as error:
             failures.append(f"{name}: {type(error).__name__}")
             continue

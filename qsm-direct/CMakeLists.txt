@@ -48,6 +48,7 @@ add_library(qmdp_core
     src/core/lossless_ui.cpp
     src/core/console_input.cpp
     src/core/console_input_device.cpp
+    src/core/parameter_sets.cpp
 )
 target_include_directories(qmdp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qmdp_core PUBLIC Threads::Threads ZLIB::ZLIB)
@@ -401,6 +402,10 @@ if(BUILD_TESTING)
     target_link_libraries(qmdp_console_input_tests PRIVATE qmdp_core Threads::Threads)
     qmdp_target_defaults(qmdp_console_input_tests)
     add_test(NAME qmdp_console_input_tests COMMAND qmdp_console_input_tests)
+    add_executable(qmdp_parameter_sets_tests tests/parameter_sets_tests.cpp)
+    target_link_libraries(qmdp_parameter_sets_tests PRIVATE qmdp_core)
+    qmdp_target_defaults(qmdp_parameter_sets_tests)
+    add_test(NAME qmdp_parameter_sets_tests COMMAND qmdp_parameter_sets_tests)
 
     if(QMDP_BUILD_DBUS)
         add_library(qmdp_test_support

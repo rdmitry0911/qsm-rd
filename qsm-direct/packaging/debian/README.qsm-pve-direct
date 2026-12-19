@@ -192,6 +192,12 @@ To pin HEVC, pair a hardware encoder with `QSM_DIRECT_CODEC=hevc`, for example:
 For VA-API additionally set
 `QSM_DIRECT_VAAPI_RENDER_NODE=/dev/dri/renderD128`.
 
+A V4L2 memory-to-memory encoder, the video block of an ARM node such as
+Qualcomm's Iris, is `h264_v4l2m2m` or `hevc_v4l2m2m`; `Automatic` and
+`Hardware only` probe it after NVENC, QSV and VA-API on a node that has
+`/dev/video*` devices, within 3 seconds. FFmpeg finds the encoder among the
+video devices itself, and the worker repeats its parameter sets at each IDR.
+
 The console Settings panel saves **Maximum video bitrate (Mbit/s)** per VM
 or LXC on the node. The range is 0.5–100 Mbit/s; existing installations default
 to 8 Mbit/s. This requires the updated `webrtcsettings` API packages

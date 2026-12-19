@@ -222,6 +222,52 @@ class DirectEncoderProbeTests(unittest.TestCase):
                 candidates=(probe.DirectEncoderSelection("libx264"),))
         self.assertIn("FFprobe is unavailable", str(raised.exception))
 
+    def test_a_v4l2_encoder_is_a_candidate_only_on_a_node_with_video_nodes(self) -> None:
+        # An ARM node's video block (Qualcomm Iris on the A16 laptop) is a V4L2
+        # memory-to-memory encoder: after the GPU encoders, before libx264.
+        original_nodes, original_render = probe._video_nodes_exist, probe._usable_render_nodes
+        try:
+            probe._usable_render_nodes = lambda: ("/dev/dri/renderD128",)  # type: ignore[assignment]
+            probe._video_nodes_exist = lambda: True  # type: ignore[assignment]
+            self.assertEqual([c.encoder for c in probe._candidates()],
+                             ["h264_nvenc", "h264_qsv", "h264_vaapi", "h264_v4l2m2m", "libx264"])
+            self.assertEqual([c.encoder for c in probe._hevc_candidates()],
+                             ["hevc_nvenc", "hevc_qsv", "hevc_vaapi", "hevc_v4l2m2m"])
+            probe._video_nodes_exist = lambda: False  # type: ignore[assignment]
+            self.assertNotIn("h264_v4l2m2m", [c.encoder for c in probe._candidates()])
+            self.assertNotIn("hevc_v4l2m2m", [c.encoder for c in probe._hevc_candidates()])
+        finally:
+            probe._video_nodes_exist = original_nodes  # type: ignore[assignment]
+            probe._usable_render_nodes = original_render  # type: ignore[assignment]
+
+    def test_a_v4l2_encoder_is_probed_with_the_workers_settings_and_a_short_bound(self) -> None:
+        calls: list[tuple[list[str], object]] = []
+
+        def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            calls.append((command, kwargs.get("timeout")))
+            if command[0].endswith("ffmpeg") and "h264_v4l2m2m" in command:
+                # A V4L2 encoder that never answers (A16's Iris on 2026-12-19).
+                raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
+            return success(command)
+
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            selected = probe.select_auto_h264_encoder(
+                run=run, which=which,
+                candidates=(probe.DirectEncoderSelection("h264_v4l2m2m"),
+                            probe.DirectEncoderSelection("libx264")))
+        self.assertEqual(selected, probe.DirectEncoderSelection("libx264"))
+        command, timeout = calls[0]
+        self.assertEqual(timeout, 3.0, "a hung V4L2 encoder must not hold the first offer for 8 s")
+        self.assertIn("format=nv12", command)
+        self.assertEqual(command[command.index("-num_output_buffers") + 1], "4")
+        self.assertEqual(command[command.index("-g") + 1], "2147483647")
+        self.assertEqual(command[command.index("-bf") + 1], "0")
+        self.assertEqual(command[-2], "h264")
+        self.assertIn("h264_v4l2m2m: TimeoutExpired", log.getvalue())
+        hevc = probe._command(probe.DirectEncoderSelection("hevc_v4l2m2m"), ffmpeg="/usr/bin/ffmpeg")
+        self.assertEqual(hevc[hevc.index("-c:v") + 1], "hevc_v4l2m2m")
+        self.assertEqual(hevc[-2], "hevc")
+
 
 if __name__ == "__main__":
     unittest.main()

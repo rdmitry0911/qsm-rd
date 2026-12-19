@@ -74,7 +74,7 @@ _NODE_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.-]{0,62}\Z")
 _SUBJECT_PATTERN = re.compile(r"\A[^\s\x00]{1,64}\Z")
 _VMID_PATTERN = re.compile(r"\A[1-9][0-9]{1,8}\Z")
 _ENCODER_PATTERN = re.compile(
-    r"\A(?:auto|h264_nvenc|h264_qsv|h264_vaapi|libx264|hevc_nvenc|hevc_qsv|hevc_vaapi)\Z")
+    r"\A(?:auto|h264_nvenc|h264_qsv|h264_vaapi|h264_v4l2m2m|libx264|hevc_nvenc|hevc_qsv|hevc_vaapi|hevc_v4l2m2m)\Z")
 _RENDER_NODE_PATTERN = re.compile(r"\A/dev/dri/renderD[0-9]{1,4}\Z")
 _CODEC_PATTERN = re.compile(r"\A(?:auto|h264|hevc)\Z")
 _ENCODER_MODE_PATTERN = re.compile(r"\A(?:auto|hardware|software)\Z")
@@ -2333,7 +2333,8 @@ class DirectSessionManager:
                 vmid=vmid, worker=worker, media=media, input=input_egress, directory=directory,
                 qemu_generation=generation, codec=codec, video_bitrate_kbps=_video_bitrate_kbps(policy),
                 adaptive_video=encoder in {"libx264", "h264_nvenc", "hevc_nvenc",
-                                           "h264_qsv", "hevc_qsv", "h264_vaapi", "hevc_vaapi"},
+                                           "h264_qsv", "hevc_qsv", "h264_vaapi", "hevc_vaapi",
+                                           "h264_v4l2m2m", "hevc_v4l2m2m"},
                 hardware=encoder != "libx264", guest=guest,
                 attached_by_pve=display_fd is not None or shared_profile is not None, pcm=pcm,
                 microphone=MicrophoneRoute(lambda data: transport.pcm.send(PCM_MICROPHONE, data)),
@@ -2473,7 +2474,8 @@ class DirectSessionManager:
                 vmid=vmid, worker=worker, media=media, input=input_egress, directory=directory,
                 qemu_generation=generation, codec=codec, video_bitrate_kbps=_video_bitrate_kbps(policy),
                 adaptive_video=encoder in {"libx264", "h264_nvenc", "hevc_nvenc",
-                                           "h264_qsv", "hevc_qsv", "h264_vaapi", "hevc_vaapi"},
+                                           "h264_qsv", "hevc_qsv", "h264_vaapi", "hevc_vaapi",
+                                           "h264_v4l2m2m", "hevc_v4l2m2m"},
                 hardware=encoder != "libx264", guest=guest, kind="lxc", pcm=pcm,
                 audio_relay=relay,
                 microphone=MicrophoneRoute(relay.microphone) if relay is not None else None,

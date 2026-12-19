@@ -24,6 +24,7 @@
 #include "core/video_envelope.hpp"
 #include "core/capture_frame_queue.hpp"
 #include "core/console_input_device.hpp"
+#include "core/parameter_sets.hpp"
 #include "core/lossless_ui.hpp"
 #include "core/ui_info_result.hpp"
 #include "interfaces/media_adapter.hpp"
@@ -751,7 +752,8 @@ public:
     static bool supports(std::string_view encoder) {
         return encoder == "libx264" || encoder == "h264_nvenc" || encoder == "hevc_nvenc" ||
                encoder == "h264_qsv" || encoder == "hevc_qsv" ||
-               encoder == "h264_vaapi" || encoder == "hevc_vaapi";
+               encoder == "h264_vaapi" || encoder == "hevc_vaapi" ||
+               encoder == "h264_v4l2m2m" || encoder == "hevc_v4l2m2m";
     }
 
     // Open trusted host hardware before an LXC worker drops its privileges.
@@ -779,7 +781,14 @@ public:
                      bool cropped = false)
         : width_(width), height_(height), fps_(fps), encoder_(encoder),
           vaapi_(std::string_view(encoder).ends_with("_vaapi")),
-          qsv_(std::string_view(encoder).ends_with("_qsv")), cropped_(cropped) {
+          qsv_(std::string_view(encoder).ends_with("_qsv")),
+          v4l2_(std::string_view(encoder).ends_with("_v4l2m2m")), cropped_(cropped) {
+        if (v4l2_) {
+            // A V4L2 memory-to-memory encoder (Qualcomm Iris) emits its
+            // parameter sets once; a joining console needs them at each IDR.
+            repeater_.emplace(std::string_view(encoder).starts_with("hevc_") ? qmdp::AnnexBCodec::hevc
+                                                                              : qmdp::AnnexBCodec::h264);
+        }
         if (width == 0U || height == 0U || width > static_cast<std::uint32_t>(INT_MAX) ||
             height > static_cast<std::uint32_t>(INT_MAX) || fps == 0U ||
             fps > static_cast<std::uint32_t>(INT_MAX) || !supports(encoder)) {
@@ -822,7 +831,7 @@ public:
             if (frame_ == nullptr || packet_ == nullptr) {
                 throw WorkerError("cannot allocate in-process video frame/packet");
             }
-            const auto software_format = vaapi_ || qsv_ ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+            const auto software_format = vaapi_ || qsv_ || v4l2_ ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
             frame_->format = software_format;
             frame_->width = static_cast<int>(width);
             frame_->height = static_cast<int>(height);
@@ -860,8 +869,9 @@ public:
 
     // All codec access stays on the video thread. libx264/NVENC read live
     // rate settings. VA-API caches them at open; QSV cannot reset its HRD
-    // buffer size on all drivers. Reopen those codecs on a rate change,
-    // retaining the device, upload pool and increasing source timestamps.
+    // buffer size on all drivers; FFmpeg's V4L2 wrapper sets its controls
+    // only at open. Reopen those codecs on a rate change, retaining the
+    // device, upload pool and increasing source timestamps.
     void set_bitrate(std::uint32_t bitrate_kbps) {
         if (bitrate_kbps < 500U || bitrate_kbps > 100'000U) {
             throw WorkerError("invalid live video bitrate");
@@ -870,7 +880,7 @@ public:
         if (context_->bit_rate == bits) {
             return;
         }
-        if (vaapi_ || qsv_) {
+        if (vaapi_ || qsv_ || v4l2_) {
             const int flushed = avcodec_send_frame(context_, nullptr);
             if (flushed < 0 && flushed != AVERROR_EOF) {
                 throw WorkerError("cannot flush " + encoder_ + " rate boundary: " + error_string(flushed));
@@ -942,7 +952,7 @@ private:
         }
         context_->width = static_cast<int>(width_);
         context_->height = static_cast<int>(height_);
-        context_->pix_fmt = vaapi_ ? AV_PIX_FMT_VAAPI : qsv_ ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        context_->pix_fmt = vaapi_ ? AV_PIX_FMT_VAAPI : qsv_ || v4l2_ ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
         context_->color_range = AVCOL_RANGE_MPEG;
         context_->colorspace = AVCOL_SPC_SMPTE170M;
         context_->color_primaries = AVCOL_PRI_BT709;
@@ -985,7 +995,7 @@ private:
         AVDictionary *options = nullptr;
         // Packets already delimit access units. Intel's HEVC VA-API path
         // escapes an inserted AUD's Annex B start code a second time.
-        (void) av_dict_set(&options, "aud", encoder_ == "hevc_vaapi" ? "0" : "1", 0);
+        if (!v4l2_) { (void) av_dict_set(&options, "aud", encoder_ == "hevc_vaapi" ? "0" : "1", 0); }
         if (encoder_ == "h264_nvenc" || encoder_ == "hevc_nvenc") {
             (void) av_dict_set(&options, "preset", cropped_ ? "p4" : "p1", 0);
             (void) av_dict_set(&options, "tune", "ll", 0);
@@ -1021,6 +1031,12 @@ private:
                 (void) av_dict_set_int(&options, "max_frame_size", cropped_
                     ? context_->rc_buffer_size / 8 : context_->bit_rate / fps_ / 8, 0);
             }
+        } else if (v4l2_) {
+            // One picture is in the encoder at a time (each is received before
+            // the next is sent), so a few input buffers are plenty; FFmpeg's 16
+            // would hold 16 full pictures (125 MB at 2880x1800).
+            (void) av_dict_set(&options, "num_output_buffers", "4", 0);
+            (void) av_dict_set(&options, "num_capture_buffers", "4", 0);
         } else if (vaapi_) {
             (void) av_dict_set(&options, "async_depth", "1", 0);
             // AMD pads CBR with filler up to the target even for a static picture,
@@ -1052,11 +1068,23 @@ private:
             if (received < 0) {
                 throw WorkerError("video encoder did not produce a packet: " + error_string(received));
             }
+            std::vector<std::uint8_t> bytes {packet_->data, packet_->data + packet_->size};
+            bool keyframe = (packet_->flags & AV_PKT_FLAG_KEY) != 0;
+            if (repeater_) {
+                auto repeated = repeater_->process(bytes);
+                if (repeated.bytes.empty()) {
+                    // Parameter sets on their own: kept for the next picture.
+                    av_packet_unref(packet_);
+                    continue;
+                }
+                bytes = std::move(repeated.bytes);
+                keyframe = keyframe || repeated.keyframe;
+            }
             const auto stamp = capture_times_.find(packet_->pts);
             const auto captured = stamp == capture_times_.end() ? CapturedVideo {} : stamp->second;
             if (stamp != capture_times_.end()) { capture_times_.erase(stamp); }
-            result.push_back({.bytes = {packet_->data, packet_->data + packet_->size},
-                              .keyframe = (packet_->flags & AV_PKT_FLAG_KEY) != 0, .capture = captured.capture, .region = captured.region,
+            result.push_back({.bytes = std::move(bytes),
+                              .keyframe = keyframe, .capture = captured.capture, .region = captured.region,
                               .refresh_token = captured.refresh_token, .codec_bitrate = captured.codec_bitrate});
             av_packet_unref(packet_);
         }
@@ -1080,7 +1108,8 @@ private:
 
     std::uint32_t width_, height_, fps_;
     std::string encoder_;
-    bool vaapi_, qsv_, cropped_;
+    bool vaapi_, qsv_, v4l2_, cropped_;
+    std::optional<qmdp::ParameterSetRepeater> repeater_;
     const AVCodec *codec_ {};
     AVCodecContext *context_ {};
     AVFrame *frame_ {}, *upload_ {};
