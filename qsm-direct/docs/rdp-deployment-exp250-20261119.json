@@ -1,0 +1,54 @@
+{
+ "date": "2026-11-19",
+ "recorded": "2026-12-19, from the install directories and dpkg logs on the nodes and the build tree on the controller (read only); no record was written at install time",
+ "status": "Installed on 192.168.64.20, 172.16.16.17 and 10.30.0.240 on 2026-11-19; not published. Merged into main on 2026-12-19 as the base of the next release.",
+ "version": "0.4.0+stock4.14~exp250",
+ "source_commit": "1acdc1c5ab3805f5f0945e1b46b7f58be5a7dea6",
+ "branch": "fix/console-external-audio-display-20261119",
+ "source_check": "The build tree /var/tmp/pve-dev-trixie/work-exp250/qsm-direct is identical to git archive of 1acdc1c: 1429 files, no difference, nothing extra.",
+ "builds": {
+  "exp243": "192.168.64.20 and 10.30.0.240, 2026-11-18; back to exp242 within three minutes",
+  "exp244-exp249": "192.168.64.20 and 10.30.0.240, 2026-11-18 to 2026-11-19, one after another; 172.16.16.17 went from exp239 to exp249",
+  "exp250": "all three nodes",
+  "records": "Build trees /var/tmp/pve-dev-trixie/work-exp241 to work-exp250. No qualification or measurement record of exp243-exp250 was found in git or on the nodes."
+ },
+ "what_since_exp242": [
+  "Media worker: a full-desktop codec target leaves the transport reserve (de8de26).",
+  "Direct encoder: a codec is offered only if its stream presents the guest display (fa6c306).",
+  "Console: an OVMF VM keeps its PS/2 controller, so a firmware warm reboot keeps the keyboard (353e724).",
+  "Console: a refused Display1 size is the terminal answer for that size (0ed9e92).",
+  "Console: one guest display size request per window drag (1df7eda).",
+  "Console: only the active console sizes a shared VM display (0345f84).",
+  "Terminal: the external Display1 profile takes QSM sound on an audio device (2d3b4cf), and keeps its console entry (1acdc1c).",
+  "The VA-API full-plane VBR experiment and its revert (2a84328, 58cce59) cancel out."
+ ],
+ "packages_sha256": {
+  "qsm-console-guest_0.4.0+stock4.14~exp250_all.deb": "c20e93e5091d48e6a93090923099bb9817f6fc01ef4fc13e6a47378ceb5a3a9a",
+  "qsm-pve-direct-gateway_0.4.0+stock4.14~exp250_all.deb": "2aa757c79ed96b758235d92712397a894cac1dc4d8f7c24cf37b27b553a4b3aa",
+  "qsm-pve-direct-lxc_0.4.0+stock4.14~exp250_amd64.deb": "67d25f2a21edc388615f45003ef6c1ba80e4658f7db3eaa8d8016ed52d8dee64",
+  "qsm-pve-direct-standalone_0.4.0+stock4.14~exp250_all.deb": "5e31dc380dc1d307a64b03ecb1f09da116865b651745c9fb26fd57d411ef0c19",
+  "qsm-pve-direct_0.4.0+stock4.14~exp250_amd64.deb": "420def948c5f8a186bb305ad6435754b2b0e384671deb182104f7fea1c398578",
+  "qsm-qt-input-geometry_0.4.0+stock4.14~exp250_amd64.deb": "a3591133f8fb134e24cb29289c1103e97fa0879051e429a2858da4528d7b666c",
+  "same_on": "the controller's build output and /root/qsm-exp250-install-20261119 on all three nodes",
+  "not_built": "qsm-desktop-agent"
+ },
+ "install": {
+  "method": "deploy-exp250.sh: wait until no media worker, no signal connection and no terminal or signal journal line for 120 s; then one dpkg -i of the four host packages; record packages, services, buses and QEMU processes before and after. The guest debs were copied, not installed on the hosts.",
+  "times_utc": {
+   "172.16.16.17": "2026-11-19T13:51:04Z",
+   "192.168.64.20": "2026-11-19T13:55:00Z",
+   "10.30.0.240": "2026-11-19T13:55:05Z"
+  },
+  "before": "qsm-pve-direct, -standalone, -gateway and -lxc at exp249; pve-ui-overlays 0.1.0",
+  "after": "the same four at exp250",
+  "checks": "On every node the gateway's haproxy.cfg was unchanged, the QEMU processes were the same (2, 3 and 12), and the terminal and signal journals had no error line after the install.",
+  "rollback": "dpkg -i of the exp249 debs kept in /root/qsm-exp249-install-20261119 on each node"
+ },
+ "runtime_to_2026_12_19": {
+  "192.168.64.20": "terminal and signal running since the install, 0 restarts; its journal reaches back only to 2026-11-24, and since then has 0 error-priority lines and 2 connected sessions, last 2026-12-16",
+  "172.16.16.17": "running since the node's start on 2026-12-08, 0 restarts, 0 error-priority lines since 2026-11-19, 9 connected sessions, last 2026-12-17",
+  "10.30.0.240": "running since the node's start on 2026-12-10, 0 restarts, 0 error-priority lines since 2026-11-19, 22 connected sessions, last 2026-12-11",
+  "companions_now": "pve-ui-overlays 0.1.1 and qdev-host 0.6.8 from the signed repository (2026-11-28)"
+ },
+ "not_in_exp250": "Main's SCTP ordered-delivery backport for aiortc 1.11 (f8d5cd0: keyboard, mouse and resize stalled for the rest of a session on a lossy path) and the standalone QEMU launcher's hooks in the console page and media worker (1f213af, 9df055c). They reach the nodes only with a build from main after the merge."
+}
