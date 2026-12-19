@@ -4,7 +4,18 @@ Proxmox takes no pull requests: patches go to `pve-devel@lists.proxmox.com`
 with `git send-email`, and every contributor signs a CLA first
 ([developer documentation](https://pve.proxmox.com/wiki/Developer_Documentation)).
 
-## Current status (2026-11-18)
+## Current status (2026-12-19)
+
+[Stock4.14~exp252](https://github.com/rdmitry0911/qsm-rd/releases/tag/v0.4.0-qsm-direct-20261219-stock4.14-exp252)
+publishes the lossy-path input fix (aiortc 1.11 SCTP), one resize per drag, the
+physical-screen and panel display profiles with the console's own input devices,
+guest pointer images up to 128 pixels, the OVMF PS/2 fix, the full-desktop frame
+rate fix, sound for the external Display1 profile and direct V4L2 encoders.
+[Release notes](release-stock4.14-exp252-2026-12-19.txt) and
+[forum update](forum-stock4.14-exp252-update-2026-12-19.txt).
+Guest packages do not need an update for these changes.
+
+## Previous publication (2026-11-18)
 
 [Stock4.14~exp242](https://github.com/rdmitry0911/qsm-rd/releases/tag/v0.4.0-qsm-direct-20261118-stock4.14-exp242)
 publishes the external Display1 profile for qdev-host devices, input and gateway

@@ -1,0 +1,83 @@
+Hi guys,
+
+a new preview is on the signed APT repository: 0.4.0+stock4.14~exp252.
+It also covers exp242, which I did not post here, so this is everything
+since exp233.
+
+The fix most of you will notice: on a lossy link, for example a VPN with
+about 120 ms RTT, keyboard, mouse buttons and window resizing could stop
+for the rest of the session while video kept going. It came from the
+SCTP code of aiortc 1.11, the version PVE 9 ships, and the console now
+carries the upstream fix. In a lab path with 1-2% loss, input used to
+stop within a minute and now keeps flowing.
+
+Resizing the console window now changes the guest's resolution once per
+drag, when you let go, instead of about once a second while you drag.
+With two consoles open on one VM, the one you last typed or clicked in
+decides the size; before, they fought over it.
+
+If a VM's display drives a real screen (a qdev-host display with --kms,
+for example a laptop panel showing the VM), the console leaves that
+screen's mode alone and scales the picture instead. It used to switch
+the panel to the browser window's size. Such a VM can also get the
+console's own keyboard and pointer, given to the guest by its own device
+functions, instead of input injected into its physical devices. That
+part is written for macOS guests with v-aux; docs/PANEL_CONSOLE.md has
+the setup, and on other VMs nothing changes.
+
+A guest pointer bigger than 64 pixels, as macOS draws at HiDPI, now
+shows in the console; before, the console showed no guest pointer at
+all for such a guest.
+
+VMs with OVMF keep their PS/2 controller. QSM used to turn it off, and
+OVMF needs it for a warm reset, so a firmware reset could hang the VM
+before the OS started. For an existing OVMF VM, save its Display
+settings once and stop/start it when convenient. The upgrade itself
+does not touch running VMs.
+
+On AMD with VA-API, a full-desktop console now keeps its frame rate at
+the configured bitrate (it was stuck around 45-53 fps at 1080p60), and a
+node whose HEVC encoder pads the picture streams H.264 instead of an
+image that never matches the window.
+
+From exp242: QSM can show a display device that qdev-host runs through
+vfio-user with its own Display1 interface, and now with QSM sound too
+(qdev-host 0.6.4 or newer). A QSM-managed console keeps one USB keyboard,
+on the first EHCI controller on q35, which fixes keyboard input that
+came and went in macOS guests. The core depends on a VA-API driver, and
+if encoding falls back to the CPU, the terminal journal says which
+hardware encoder failed and why.
+
+To update, include all QSM profiles installed on the node:
+
+[CODE]
+apt update
+apt install --only-upgrade qsm-archive-keyring qsm-pve-direct qsm-pve-direct-standalone
+[/CODE]
+
+Add qsm-pve-direct-lxc and qsm-pve-direct-gateway if installed. Coming
+from exp223 or older, first add pve-ui-overlays to the Package line of
+/etc/apt/preferences.d/qsm-direct.pref. Then reload PVE with cache bypass
+and reopen consoles. QSM service restarts interrupt open consoles, while
+guests keep running. No guest package update is needed.
+
+exp252 runs on my three nodes since today, and exp250, the first half of
+this without the lossy-link fix and the screen and input work, ran there
+for a month without a service restart or an error in the journal. The
+release passed the full test suite on Debian 13, but I did not repeat the
+performance measurements, so no new numbers this time.
+
+Release notes, source, packages and signed checksums:
+https://github.com/rdmitry0911/qsm-rd/releases/tag/v0.4.0-qsm-direct-20261219-stock4.14-exp252
+
+APT repository:
+https://rdmitry0911.github.io/qsm-rd/
+
+Reports from VPN and other lossy links would help most, and from
+anyone resizing consoles of macOS guests. Please include the browser,
+guest and whether you use direct UDP or the TCP 8006 gateway.
+
+Project sponsor: Takt (https://taktcycles.com/).
+
+Thank you,
+Dmitry

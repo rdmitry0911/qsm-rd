@@ -1,0 +1,42 @@
+{
+ "date": "2026-12-19",
+ "recorded": "2026-12-19, from the deploy logs in /root/qsm-exp252-install-20261219 on each node",
+ "status": "installed on the three nodes; published the same day (see the publication record)",
+ "version": "0.4.0+stock4.14~exp252",
+ "source_commit": "90ddd365546c2859fd6282208f4bb8c61e261f3d",
+ "branch": "main",
+ "source_check": "The build tree matched git archive of the source commit in all 1476 files.",
+ "what_since_exp250": [
+  "main's SCTP ordered-delivery backport for aiortc 1.11 (input no longer stops on a lossy path) and the standalone launcher's hooks",
+  "a display with --kms keeps its mode (the worker answers size requests itself); the panel profile for a qdev-host display served peer to peer",
+  "the console's own uinput keyboard and clickpad for VMs whose device functions take them; the clickpad moves in time and is steered by the guest's pointer position",
+  "guest pointer images up to 128 pixels (larger ones were dropped with every movement)",
+  "V4L2 memory-to-memory encoders driven directly by the worker, probed through its --encoder-check"
+ ],
+ "packages_sha256": {
+  "qsm-console-guest_0.4.0+stock4.14~exp252_all.deb": "e83a184117f89a37bc3a510191974b860cc5774ad387af9710d9ca275aa5885c",
+  "qsm-desktop-agent_0.4.0+stock4.14~exp252_amd64.deb": "aef81daa919096f91cfb5f0fbe6f184374d8d12d94b612c78d6b8f6d9513bb02",
+  "qsm-pve-direct-gateway_0.4.0+stock4.14~exp252_all.deb": "a484c3cfbf1ca9b707abb567e5b2ed1c6afa631bfdda8da3578d3e9045dbab6c",
+  "qsm-pve-direct-lxc_0.4.0+stock4.14~exp252_amd64.deb": "5efc99f938cf4453c5a9be43292f3ad4ce18bdbb03611f15206b8b8b0cbf1867",
+  "qsm-pve-direct-standalone_0.4.0+stock4.14~exp252_all.deb": "15aabab10195d86f4fa0042650653e511700276fc13a6171dabf3cf84ad30a12",
+  "qsm-pve-direct_0.4.0+stock4.14~exp252_amd64.deb": "b40245582c6bb9abc6d4e18901394d0d598381922156ec1806ef3f7a86e27db3",
+  "qsm-qt-input-geometry_0.4.0+stock4.14~exp252_amd64.deb": "7e2561593eb0f53034a5206d5db2a257d6053d88c2abc175a3e04aac8eb70539"
+ },
+ "install": {
+  "method": "deploy-exp252.sh (deploy-exp250.sh with the version changed): wait until no media worker, no signal connection and no terminal or signal journal line for 120 s; then one dpkg -i of the four host packages; record packages, services, buses and QEMU processes before and after.",
+  "times_utc": {
+   "172.16.16.17": "2026-12-19T19:50:52Z",
+   "192.168.64.20": "2026-12-19T19:51:14Z",
+   "10.30.0.240": "2026-12-19T19:51:29Z"
+  },
+  "before": "qsm-pve-direct, -standalone, -gateway and -lxc at exp250; pve-ui-overlays 0.1.1",
+  "after": "the same four at exp252",
+  "checks": "Every node was idle at once; dpkg and dpkg --audit exited 0; the gateway's haproxy.cfg was unchanged, the QEMU processes were the same (3, 3 and 11), and the terminal and signal journals had no error line after the install.",
+  "rollback": "dpkg -i of the exp250 debs kept in /root/qsm-exp250-install-20261119 on each node (ROLLBACK.txt there)"
+ },
+ "after_install": {
+  "console_smoke": "A read-only console (no input) opened by the terminal's own socket: VM 103 on 172.16.16.17 at 3840x2160, 169 frames in 6 s, first picture after 1.5 s; VM 118 on 10.30.0.240, 170 frames in 6 s, first picture after 2.4 s; both h264_vaapi; worker errors 0.",
+  "side_effect": "VM 118's display follows a console's window size, and the smoke console asked for 1440x900, as a browser console of that size would; its earlier mode is not recorded."
+ },
+ "guest_packages": "qsm-console-guest, qsm-desktop-agent and qsm-qt-input-geometry have exp242's payload file for file (only their changelogs differ)."
+}

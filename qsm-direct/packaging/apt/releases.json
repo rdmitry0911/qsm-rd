@@ -1142,6 +1142,61 @@
           "sha256": "b256744282c319b6b9b92a4d2ad043005e11ca06287bcd73a3fe40c4bf5e559d"
         }
       ]
+    },
+    {
+      "tag": "v0.4.0-qsm-direct-20261219-stock4.14-exp252",
+      "source_commit": "90ddd365546c2859fd6282208f4bb8c61e261f3d",
+      "assets": [
+        {
+          "filename": "qsm-console-guest_0.4.0+stock4.14~exp252_all.deb",
+          "package": "qsm-console-guest",
+          "version": "0.4.0+stock4.14~exp252",
+          "architecture": "all",
+          "sha256": "e83a184117f89a37bc3a510191974b860cc5774ad387af9710d9ca275aa5885c"
+        },
+        {
+          "filename": "qsm-desktop-agent_0.4.0+stock4.14~exp252_amd64.deb",
+          "package": "qsm-desktop-agent",
+          "version": "0.4.0+stock4.14~exp252",
+          "architecture": "amd64",
+          "sha256": "aef81daa919096f91cfb5f0fbe6f184374d8d12d94b612c78d6b8f6d9513bb02"
+        },
+        {
+          "filename": "qsm-pve-direct-gateway_0.4.0+stock4.14~exp252_all.deb",
+          "package": "qsm-pve-direct-gateway",
+          "version": "0.4.0+stock4.14~exp252",
+          "architecture": "all",
+          "sha256": "a484c3cfbf1ca9b707abb567e5b2ed1c6afa631bfdda8da3578d3e9045dbab6c"
+        },
+        {
+          "filename": "qsm-pve-direct-lxc_0.4.0+stock4.14~exp252_amd64.deb",
+          "package": "qsm-pve-direct-lxc",
+          "version": "0.4.0+stock4.14~exp252",
+          "architecture": "amd64",
+          "sha256": "5efc99f938cf4453c5a9be43292f3ad4ce18bdbb03611f15206b8b8b0cbf1867"
+        },
+        {
+          "filename": "qsm-pve-direct-standalone_0.4.0+stock4.14~exp252_all.deb",
+          "package": "qsm-pve-direct-standalone",
+          "version": "0.4.0+stock4.14~exp252",
+          "architecture": "all",
+          "sha256": "15aabab10195d86f4fa0042650653e511700276fc13a6171dabf3cf84ad30a12"
+        },
+        {
+          "filename": "qsm-pve-direct_0.4.0+stock4.14~exp252_amd64.deb",
+          "package": "qsm-pve-direct",
+          "version": "0.4.0+stock4.14~exp252",
+          "architecture": "amd64",
+          "sha256": "b40245582c6bb9abc6d4e18901394d0d598381922156ec1806ef3f7a86e27db3"
+        },
+        {
+          "filename": "qsm-qt-input-geometry_0.4.0+stock4.14~exp252_amd64.deb",
+          "package": "qsm-qt-input-geometry",
+          "version": "0.4.0+stock4.14~exp252",
+          "architecture": "amd64",
+          "sha256": "7e2561593eb0f53034a5206d5db2a257d6053d88c2abc175a3e04aac8eb70539"
+        }
+      ]
     }
   ]
 }

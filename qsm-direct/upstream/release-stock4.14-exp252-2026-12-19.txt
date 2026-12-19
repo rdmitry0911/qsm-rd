@@ -1,0 +1,170 @@
+QSM Direct 0.4.0+stock4.14~exp252
+Input on lossy links, one resize per drag, a physical screen keeps its mode, OVMF warm reset
+
+Unofficial preview for Proxmox VE 9 / Debian 13, amd64. Uses official
+Proxmox packages. Signed APT repository:
+https://rdmitry0911.github.io/qsm-rd/
+
+Changes since the published exp242
+
+Keyboard, mouse buttons and resize no longer stop on a lossy path. Over
+a VPN with about 120 ms RTT and packet loss they stopped for the rest of
+the session while video went on, after 20 s in one case and 3.5 min in
+another. The cause is the SCTP receive path of aiortc 1.11, which Debian
+13 and PVE 9 ship: an ordered control message queued behind other
+channels' data could be dropped by the next FORWARD TSN, and the ordered
+channel then waited for it forever. The bridge now carries aiortc
+1.16's fix for aiortc older than 1.16. In a lab path with 60 ms each way
+and 1% or 2% loss, input stopped within 15-50 s before the fix and kept
+flowing for 120-150 s after it.
+
+Resizing the console window sends the guest one size per drag, when the
+window has stopped changing, as Apple's own VM viewer does. Before, it
+sent about one intermediate size per second during a drag, and every
+accepted size is a full display reconfiguration in the guest. With two
+consoles of different sizes on one VM, only the console with the latest
+user input sets the guest's size; they used to pull it back and forth.
+A size the display refuses is now the final answer for that size: the
+console stops resending it, and on the VirGL profile input no longer
+stops after such a refusal.
+
+A display that drives a physical screen keeps its mode. A qdev-host
+display device with --kms shows the guest on a real screen, for example
+a laptop's panel. The console no longer asks such a display for the
+browser window's size: it scales the picture, and its status says the
+screen keeps its size. Connecting a console to such a VM used to switch
+the panel to the window's mode (1440x676 in one case). This holds for
+the external Display1 profile and for a new panel profile: a qdev-host
+device that serves Display1 to each peer that connects to its socket
+(--display-p2p) instead of joining the VM's bus. The terminal connects
+to that socket for each console; no QSM bus is made for such a VM.
+
+The console can bring its own keyboard and pointer to a VM that has
+physical ones. The terminal creates uinput devices
+qsm-console-<VMID>-keyboard and qsm-console-<VMID>-trackpad when one of
+the VM's device functions takes them by name (v-aux keyboard and
+trackpad functions with match= and grab=1), and the console's input goes
+there instead of being injected into the guest's physical devices. The
+pointer is a clickpad steered onto the browser's position from the
+guest's own pointer position; it moves the way macOS's trackpad stack
+reads fingers in time. Input is written only while the guest's function
+holds the device, never to the node's own console. docs/PANEL_CONSOLE.md
+describes the setup. On other VMs nothing changes.
+
+Guest pointer images up to 128 pixels. A HiDPI guest's pointer images
+can be larger than 64 pixels (macOS's arrow at 2x is 56x80). The worker
+and the bridge refused them, and with the image every movement that
+referred to it, so the console showed no guest pointer at all. They now
+take up to 128 pixels, the largest image a browser takes for a CSS
+cursor.
+
+OVMF VMs keep their PS/2 controller. QSM added -machine i8042=off to
+every managed VM, but OVMF resets the machine warm only through that
+controller, so a firmware warm reset hung the VM before its OS started.
+It was seen on a macOS VM's first boot with a new GPU ROM. Keyboard
+input still goes to QSM's USB keyboard. SeaBIOS VMs keep i8042=off. For
+an existing OVMF VM, save its Display settings to rewrite the managed
+arguments, then stop and start the VM when convenient. Installing the
+package does not change running VMs.
+
+A full-desktop stream keeps its frame rate when the encoder meets its
+bitrate. The encoder's target was the configured ceiling while the
+sender charges every byte plus a 12% transport reserve against that same
+ceiling, so an encoder that met its target could not keep the cadence on
+any path. AMD VA-API pads every picture to the target, so a 1080p
+console ran at 44-53 fps on an open LAN. The target is now 100/112 of
+the ceiling (7.1 Mbit/s for 8). The same encoder code on that node then
+admitted 59.8 fps of 60.
+
+A codec is offered only if its stream shows the guest's exact picture
+size. AMD hevc_vaapi with Mesa 25.0.7 pads pictures, 1920x1080 to
+1920x1088, so a console on HEVC never saw the size it asked for and kept
+resending it. The encoder probe now encodes 1410x686 and reads the size
+back; such a node streams H.264, and the journal says why once.
+
+The external Display1 profile, a qdev-host display device that serves
+Display1 itself, can now carry QSM sound: one audio-only QEMU display
+-display dbus,p2p=yes,audiodev=qsm-direct-audio next to one
+-audiodev dbus,id=qsm-direct-audio. This needs qdev-host 0.6.4 or newer,
+which exports QEMU's audio next to the device. On such a VM the QSM
+console entry is now enabled; it fell back to noVNC before.
+
+V4L2 memory-to-memory encoders, the video block of an ARM node such as
+Qualcomm's Iris, can encode the console (h264_v4l2m2m, hevc_v4l2m2m).
+The worker drives them directly: FFmpeg 7.1's wrapper cannot drive Iris
+(it ignores the driver's padded picture layout and sets no crop).
+Automatic and Hardware only probe them after NVENC, QSV and VA-API, on a
+node that has /dev/video* devices, within 3 seconds. These packages are
+amd64, where such encoders are rare; on a node without one nothing
+changes.
+
+The console page and media worker also carry the hooks of the source-only
+launcher for ordinary QEMU outside Proxmox (docs/STANDALONE_QEMU.md).
+They do nothing in PVE, and that launcher is not in these packages.
+
+How this version was run before release
+
+exp252 was installed on the author's three PVE 9.2 nodes on 2026-12-19
+(19:50-19:51 UTC) from these packages: each node was idle, dpkg and its
+audit were clean, the gateway configuration and the QEMU processes stayed
+as they were, and the terminal and signal journals had no error line. A
+console of a running VM on two of them came up on VA-API H.264 (3840x2160
+and 1440x900), with its first picture within 1.5-2.4 s.
+
+exp250, which is the first part of these changes without the lossy-path
+fix and the launcher hooks, ran on the same three nodes from 2026-11-19
+until this update: no service restart, no error line in the terminal and
+signal journals, 33 console sessions in all.
+
+The panel profile, the console's own input devices, the larger pointer
+images and the V4L2 encoder ran on an arm64 build of this source tree on
+a Snapdragon X2 laptop whose panel shows a macOS VM. The console kept
+the panel at 2880x1800; its keyboard woke the guest; the clickpad brought
+the guest's pointer 40 px to the browser's position in 0.2 s without
+overshooting; with the laptop's Iris encoder the console's decoded
+picture matched the display's own screendump at 40.5 dB PSNR (libx264:
+40.6 dB). Clicks and scrolling there were left to the VM's owner.
+
+Update
+
+    apt update
+    apt install --only-upgrade qsm-archive-keyring qsm-pve-direct qsm-pve-direct-standalone
+
+Include qsm-pve-direct-lxc and qsm-pve-direct-gateway in the same command
+when installed. Update all installed host profiles together. Before
+upgrading from exp223 or older, add pve-ui-overlays to the Package line
+of /etc/apt/preferences.d/qsm-direct.pref. Reload PVE with cache bypass
+and reopen consoles. QSM services restart and interrupt open consoles;
+the package upgrade does not restart guests. Guest packages have the same
+contents as in exp242 and need no update.
+
+To go back, install =0.4.0+stock4.14~exp242 for every installed QSM host
+package in one apt command with --allow-downgrades, and read APT's plan
+before confirming.
+
+Verification
+
+All seven packages were built from a git archive of the source commit,
+host packages and the desktop agent in Debian 13, the Qt geometry package
+in Debian 12; the build tree matched the archive in all 1476 files. The
+guest packages have exp242's payload file for file.
+
+In an isolated Debian 13 chroot with real devices, a pty and a private
+network: 46 of 46 CTest gates, 688 Python tests in 30 files (303 of them
+for the browser bridge, on aiortc 1.11.0) and 18 Node test programs
+passed. The standalone launcher's 33 tests passed in its own Python
+environment with aiohttp. A local APT site with these packages passed
+the repository's verify.py, and APT simulated the update from exp250 and
+from exp242 as four upgrades with nothing removed, and the way back to
+exp242 as four downgrades with nothing removed.
+
+Review material
+
+Release tag and package source: 90ddd365546c2859fd6282208f4bb8c61e261f3d
+on main.
+
+Attached: seven QSM packages, source archive, build provenance, install
+guides and signed SHA256SUMS.
+
+Signing key: BA99528182B7EADD0199B6986A09741B1DBEAEF2
+Project sponsor: Takt (https://taktcycles.com/).

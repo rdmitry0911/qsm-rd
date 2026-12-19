@@ -37,8 +37,22 @@ also updates the old saved one-finger selection default.
 
 ## Installation profiles
 
-[Stock4.14~exp242 source, debs and instructions](https://github.com/rdmitry0911/qsm-rd/releases/tag/v0.4.0-qsm-direct-20261118-stock4.14-exp242)
+[Stock4.14~exp252 source, debs and instructions](https://github.com/rdmitry0911/qsm-rd/releases/tag/v0.4.0-qsm-direct-20261219-stock4.14-exp252)
 are the current preview, also on the [signed APT repository](https://rdmitry0911.github.io/qsm-rd/).
+
+**Stock4.14~exp252 (2026-12-19).** Keyboard, mouse buttons and resize no longer
+stop on a lossy path: the bridge carries aiortc 1.16's SCTP receive fix for the
+aiortc 1.11 that PVE 9 ships. A console window sends the guest one size per drag,
+the console with the latest input sizes a shared display, and a refused size is
+final. A display that drives a physical screen (a qdev-host display with `--kms`)
+keeps its mode, and a qdev-host display served peer to peer is the new panel
+profile; such a VM can get the console's own keyboard and pointer through its
+device functions ([panel console](docs/PANEL_CONSOLE.md)). Guest pointer images up
+to 128 pixels show. OVMF VMs keep their PS/2 controller, a full-desktop stream
+keeps its frame rate at its bitrate, the external Display1 profile can carry QSM
+sound, and the worker drives V4L2 memory-to-memory encoders directly. See the
+[release notes](upstream/release-stock4.14-exp252-2026-12-19.txt). Guest packages
+need no update for these changes.
 
 **Stock4.14~exp242 (2026-11-18).** The console accepts a qdev-host device
 that provides its own Display1 interface, with its private bus prepared before

@@ -286,7 +286,7 @@
   "pending": [
    "See remaining and open_findings in docs/rdp-pixel-history-20261105.json"
   ],
-  "production_node_20": "0.4.0+stock4.14~exp250 since 2026-11-19, not published (source 1acdc1c, merged into main on 2026-12-19), with pve-ui-overlays 0.1.1 and qdev-host 0.6.8 from the signed repository; gateway enabled.",
+  "production_node_20": "0.4.0+stock4.14~exp252 since 2026-12-19 (source 90ddd36 on main), with pve-ui-overlays 0.1.1 and qdev-host 0.6.8 from the signed repository; gateway enabled.",
   "video_scheduling_changed": true,
   "rollout_gate": "Keep the working production baseline until automatic bandwidth transitions and mixed-content acceptance confirm bounded text/video latency, exact static pixels and video quality; weak pilot booleans and unit checks alone are insufficient",
   "evidence_directories": [
@@ -604,7 +604,7 @@
   "av_sync": "docs/rdp-av-sync-20261105.json",
   "full_screen_narrow": "docs/rdp-full-screen-narrow-20261105.json",
   "exact_ui_default_decision": "User decision 2026-11-05: exact UI and video regions are on by default; the user's checkbox and node settings can turn them off.",
-  "deployment": "docs/rdp-deployment-exp250-20261119.json",
+  "deployment": "docs/rdp-deployment-exp252-20261219.json",
   "publication": "docs/rdp-publication-exp242-20261118.json",
   "file_manager": {
    "state": "Published as exp223 on 2026-11-07. See docs/rdp-publication-exp223-20261107.json.",
@@ -614,19 +614,15 @@
    ],
    "before_the_next_measurement": "Recreate the LXC 108 fixture, lost when the container stopped, and take a new verify-lxc baseline."
   },
-  "nodes_17_and_240": "0.4.0+stock4.14~exp250 since 2026-11-19 with pve-ui-overlays 0.1.1 and qdev-host 0.6.8, gateway enabled on both.",
+  "nodes_17_and_240": "0.4.0+stock4.14~exp252 since 2026-12-19 with pve-ui-overlays 0.1.1 and qdev-host 0.6.8, gateway enabled on both.",
   "deployment_exp229": "docs/rdp-deployment-exp229-20261108.json",
   "deployment_exp231": "docs/rdp-deployment-exp231-20261108.json",
   "next_release": {
-   "version": "0.4.0+stock4.14~exp251",
-   "source_commit": "a0a7811d95f2c8302ef09e5ed1b492c039f7fa0f",
-   "what": "exp250 (resize per drag, active console sizes a shared display, refused sizes final, OVMF keeps i8042, full-plane codec target leaves the transport reserve, exact-size codec probe, external Display1 with QSM sound) plus main's SCTP ordered-delivery backport and the standalone launcher's hooks.",
-   "state": "Built on 2026-12-19 on the controller (/var/tmp/qsm-exp251-out); host packages differ from exp250 only in the media worker, browser bridge, console page and docs; guest packages have the same payload as exp242. Release notes and assets prepared, not signed or published.",
-   "checks": "CTest 44/44 in an isolated Debian 13 chroot with pty and a non-loopback interface; 672 Python tests in 29 files there; standalone suite 33/33 in its venv; 18 Node test programs; local APT site with a throwaway key: verify.py all PASS (143 packages); APT simulation from exp250 and from exp242 upgrades 4 and removes none, back to exp242 downgrades 4 and removes none.",
-   "before_publication": [
-    "Install on the three nodes with the user's approval and use the consoles.",
-    "Then the user's command to publish."
-   ]
+   "version": "0.4.0+stock4.14~exp252",
+   "source_commit": "90ddd365546c2859fd6282208f4bb8c61e261f3d",
+   "what": "exp251 (exp250 with main's SCTP fix and the launcher hooks) plus the physical-screen and panel display profiles, the console's own input devices, guest pointer images up to 128 pixels and direct V4L2 encoders. exp251 itself was never installed or published.",
+   "state": "Installed on the three nodes on 2026-12-19 and published the same day by the user's command.",
+   "checks": "CTest 46/46, 688 Python tests in 30 files (303 bridge), standalone 33/33, Node 18; local APT verify.py all PASS (143 packages); APT simulation: exp250->exp252 and exp242->exp252 four upgrades, exp252->exp242 four downgrades, nothing removed."
   }
  },
  "deployment_nodes": [

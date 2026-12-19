@@ -5,12 +5,15 @@ An unofficial, signed preview repository for **Proxmox VE 9 / Debian 13
 it still requires Proxmox VE. This is not part of the Debian or Proxmox archives.
 No patched Proxmox packages are distributed by this repository.
 
-Current preview: **0.4.0+stock4.14~exp242**. It supports qdev-host devices
-that provide their own Display1 interface and prepares their private bus before
-VM startup. It also includes the input, gateway and GPU restart handling developed
-since exp233, one managed USB keyboard on q35's first EHCI controller, a VA-API
-driver dependency and diagnostic logs when hardware encoding falls back to the
-CPU. Guest packages need no update for these changes.
+Current preview: **0.4.0+stock4.14~exp252**. Keyboard, mouse buttons and resize
+no longer stop on a lossy path (an aiortc 1.11 SCTP fix in the bridge). A console
+window sends the guest one size per drag, only the console with the latest input
+sizes a shared display, and a refused size is final. A display that drives a
+physical screen keeps its mode, and such a VM can get the console's own keyboard
+and pointer; guest pointer images up to 128 pixels show. OVMF VMs keep their PS/2
+controller so a firmware warm reset works, a full-desktop stream keeps its frame
+rate at its bitrate, and the external Display1 profile can carry QSM sound. Guest
+packages need no update for these changes.
 
 The PVE page entry uses pve-ui-overlays, served here as a dependency, and the
 optional TCP 8006 gateway publishes other node services under a path of that port.
@@ -18,7 +21,7 @@ optional TCP 8006 gateway publishes other node services under a path of that por
 of /etc/apt/preferences.d/qsm-direct.pref** (below); otherwise APT keeps the QSM
 packages back. Update all installed QSM profiles together, reload PVE with cache
 bypass and reopen consoles. Release notes:
-https://github.com/rdmitry0911/qsm-rd/releases/tag/v0.4.0-qsm-direct-20261118-stock4.14-exp242
+https://github.com/rdmitry0911/qsm-rd/releases/tag/v0.4.0-qsm-direct-20261219-stock4.14-exp252
 
 Project sponsor: Takt — https://taktcycles.com/
 
@@ -130,20 +133,14 @@ the PVE page template over from the old QSM package. A plain apt upgrade also pi
 QSM services interrupts open consoles. Profiles depend on the exact core version. Enabled gateway
 configuration is retained; installing an inactive profile does not enable it.
 
-To return to stock4.14~exp223, downgrade every installed QSM host package in
+To return to stock4.14~exp242, downgrade every installed QSM host package in
 one transaction, naming the version of each. APT removes an installed profile
-that the command leaves out, so read its plan before confirming. exp223 diverts
-the PVE template itself, which it cannot while pve-ui-overlays holds it, so hand
-the template back afterwards. With all profiles:
+that the command leaves out, so read its plan before confirming. With all profiles:
 
-    apt install --allow-downgrades qsm-pve-direct=0.4.0+stock4.14~exp223 \
-      qsm-pve-direct-standalone=0.4.0+stock4.14~exp223 \
-      qsm-pve-direct-gateway=0.4.0+stock4.14~exp223 \
-      qsm-pve-direct-lxc=0.4.0+stock4.14~exp223
-    systemctl stop pve-ui-overlays-reconcile.path
-    pve-ui-overlays remove
-    qsm-pve-direct-ui install
-    systemctl start pve-ui-overlays-reconcile.path   # keeps other overlays, e.g. qdev-host
+    apt install --allow-downgrades qsm-pve-direct=0.4.0+stock4.14~exp242 \
+      qsm-pve-direct-standalone=0.4.0+stock4.14~exp242 \
+      qsm-pve-direct-gateway=0.4.0+stock4.14~exp242 \
+      qsm-pve-direct-lxc=0.4.0+stock4.14~exp242
 
 To stop receiving updates, remove /etc/apt/sources.list.d/qsm-direct.sources
 and /etc/apt/preferences.d/qsm-direct.pref, then run apt update. Installed
