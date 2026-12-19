@@ -81,19 +81,40 @@ Two guards keep the input where it belongs:
 
 ### The pointer on a clickpad
 
-macOS moves its pointer relatively from a trackpad, with its own
-acceleration. The worker gets the guest's pointer position from the display
-(Display1 MouseSet) and moves a finger by the remaining distance times a gain
-in surface units per guest pixel; the gain is learnt from how far the pointer
-actually went, so the pointer converges on the browser's position whatever
-the guest's tracking speed. A click waits up to 350 ms for the pointer to
-arrive, then presses the clickpad under the finger. The right button is a
-two-finger click (macOS's default secondary click), a wheel step a two-finger
-drag with the content (natural scrolling). A clickpad has no middle button.
-A finger near an edge is lifted and put down again in the middle; during a
-press it stays at the edge, so a drag is not dropped. Without a pointer
-position from the display (a guest that draws its own cursor), the browser's
-movement is replayed with the current gain.
+The finger moves the way macOS's trackpad stack takes it (measured by
+osx-over-proxmox on VM 104, 2026-12-19): macOS reads fingers in time, so a
+touch that moves at once, or frames that arrive together, hardly move its
+pointer. Each frame is written in its own time:
+
+- a touch rests 30 ms before it moves;
+- then a frame every 8 ms, each moving the finger at most 48 units (1.5 mm);
+  a longer way is more frames, not larger ones;
+- the finger stays down while the pointer moves, rests 30 ms before it lifts
+  and lifts when idle (300 ms), or near an edge to land again on the side
+  with room; the next touch comes at least 120 ms after a lift;
+- a click presses the clickpad 50 ms after the last frame and releases it
+  80 ms later; the right button is the same under two fingers (macOS's
+  default secondary click); a wheel step is a two-finger drag with the
+  content (natural scrolling). A clickpad has no middle button. During a
+  press the finger stays at an edge instead of lifting, so a drag is not
+  dropped.
+
+macOS moves its pointer relatively, with its own acceleration. The worker
+gets the guest's pointer position from the display (Display1 MouseSet: the
+guest's hardware cursor) and moves the finger each frame by 12 % of the
+remaining distance times a gain in surface units per guest pixel, which keeps
+the position's lag of a few frames from overshooting. Over 120 ms windows it
+corrects the gain from the finger's net way against the pointer's, so the
+pointer converges on the browser's position whatever the guest's tracking
+speed. A click waits up to 1.5 s for the pointer to arrive.
+
+Without a usable position the browser's movement is replayed with the
+current gain (open loop): when the display sends none (a guest that draws its
+own cursor), while the pointer is hidden (MouseSet with on=0: macOS hides it
+while typing), and for the rest of the console when the reported position
+does not move over three windows of real finger travel (the worker logs
+`QSM_DIRECT_CONSOLE_INPUT pointer=open-loop`), so it never pushes the guest's
+pointer away on a position that does not follow.
 
 ## Not covered yet
 

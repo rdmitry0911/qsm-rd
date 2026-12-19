@@ -2874,7 +2874,9 @@ int run_with_display(const Options &options, DirectMediaAdapter &media, qmdp::IQ
     if (options.console_keyboard_fd >= 0 || options.console_trackpad_fd >= 0) {
         console.emplace(qmdp::UniqueFd(options.console_keyboard_fd), qmdp::UniqueFd(options.console_trackpad_fd));
         if (console->has_trackpad()) {
-            media.observe_cursor([&console](const qmdp::CursorState &cursor) { console->cursor(cursor.x, cursor.y); });
+            media.observe_cursor([&console](const qmdp::CursorState &cursor) {
+                console->cursor(cursor.x, cursor.y, cursor.visible);
+            });
         }
         console->start();
         std::cout << "QSM_DIRECT_CONSOLE_INPUT devices keyboard=" << (console->has_keyboard() ? "yes" : "no")

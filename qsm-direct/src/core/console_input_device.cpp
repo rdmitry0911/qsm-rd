@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -18,17 +20,18 @@ namespace {
 
 using namespace std::chrono_literals;
 
-// The guest's pointer moves after a frame reaches it: wait for a newer
-// MouseSet, but at least this long (an older position may still be on its
-// way) and at most the second (a pointer that does not move, e.g. at the
-// screen's edge, sends none).
-constexpr auto servo_settle = 10ms;
-constexpr auto servo_patience = 40ms;
-constexpr auto click_convergence = 350ms;
+// A click waits this long for the pointer to arrive where the browser points.
+constexpr auto click_convergence = 1500ms;
 constexpr auto pointer_lift_after = 300ms;
 constexpr auto scroll_lift_after = 150ms;
 constexpr auto attachment_cache = 100ms;
-constexpr int servo_steps_per_target = 80;
+// The servo's measuring window: finger travel against the pointer's way.
+// A pointer position that stays put over several windows of real travel is
+// not the guest's pointer (a placeholder, or one the clickpad does not
+// drive): steering on it would only push the pointer away.
+constexpr auto servo_window = 120ms;
+constexpr double still_window_units = 60.0;
+constexpr int still_windows_limit = 3;
 
 void append(std::vector<input_event>& events, std::uint16_t type, std::uint16_t code, std::int32_t value) {
     input_event event {};
@@ -187,11 +190,12 @@ void ConsoleInputDevices::scroll(std::int32_t vertical, std::int32_t horizontal)
     wake_.notify_all();
 }
 
-void ConsoleInputDevices::cursor(std::int32_t x, std::int32_t y) {
+void ConsoleInputDevices::cursor(std::int32_t x, std::int32_t y, bool visible) {
     {
         std::lock_guard lock(mutex_);
         cursor_x_ = x;
         cursor_y_ = y;
+        cursor_visible_ = visible;
         ++cursor_sequence_;
     }
     wake_.notify_all();
@@ -251,14 +255,19 @@ void ConsoleInputDevices::write_key(std::uint16_t code, bool down) {
     ++stats_.keys;
 }
 
-void ConsoleInputDevices::write_frames(const std::vector<TrackpadFrame>& frames) {
+void ConsoleInputDevices::write_frames(const std::vector<TimedFrame>& frames) {
     if (!trackpad_ || write_failed_ || frames.empty()) { return; }
     if (!attached(false)) {
         std::lock_guard lock(mutex_);
         stats_.dropped += frames.size();
         return;
     }
-    for (const auto& frame : frames) {
+    for (const auto& timed : frames) {
+        // Each frame in its own time: the guest's trackpad stack reads speed
+        // from the frames' times, and a touch needs a few of them to move.
+        const auto due = written_at_ + timed.gap;
+        if (Clock::now() < due) { std::this_thread::sleep_until(due); }
+        const auto& frame = timed.frame;
         const auto events = encode(written_, frame, slot_);
         if (!write_all(trackpad_.get(), events)) {
             write_failed_ = true;
@@ -266,10 +275,19 @@ void ConsoleInputDevices::write_frames(const std::vector<TrackpadFrame>& frames)
                       << '\n' << std::flush;
             return;
         }
+        if (written_.count == 1U && frame.count == 1U && written_.contacts[0].id == frame.contacts[0].id) {
+            window_dx_ += frame.contacts[0].x - written_.contacts[0].x;
+            window_dy_ += frame.contacts[0].y - written_.contacts[0].y;
+        }
         written_ = frame;
+        written_at_ = Clock::now();
     }
     std::lock_guard lock(mutex_);
     stats_.frames += frames.size();
+}
+
+bool ConsoleInputDevices::frame_due(Clock::time_point now) const noexcept {
+    return now >= written_at_ + gestures_.config().frame_interval;
 }
 
 void ConsoleInputDevices::execute(const Command& command) {
@@ -285,17 +303,16 @@ void ConsoleInputDevices::execute(const Command& command) {
         bool known = false;
         {
             std::lock_guard lock(mutex_);
-            known = cursor_sequence_ != 0U;
+            known = cursor_sequence_ != 0U && cursor_visible_;
         }
-        if (!known && last_point_) {
-            // No guest cursor position: replay the browser's movement.
-            write_frames(gestures_.move_by(command.a - last_point_->first, command.b - last_point_->second));
+        const bool closed_loop = known && !open_loop_;
+        if (!closed_loop && last_point_) {
+            // No usable guest pointer position: replay the browser's movement.
+            gestures_.add_travel(command.a - last_point_->first, command.b - last_point_->second);
         }
         last_point_ = std::pair {command.a, command.b};
         target_ = last_point_;
-        servo_active_ = known;
-        step_pending_ = false;
-        servo_target_steps_ = 0;
+        servo_active_ = closed_loop;
         last_pointer_activity_ = now;
         return;
     }
@@ -311,67 +328,104 @@ void ConsoleInputDevices::execute(const Command& command) {
         return;
     }
     case Kind::scroll:
-        write_frames(gestures_.scroll(command.a, command.b));
+        gestures_.scroll(command.a, command.b);
         last_scroll_ = now;
         return;
     }
 }
 
 void ConsoleInputDevices::servo(Clock::time_point now) {
-    if (!servo_active_ || !target_ || !trackpad_) { return; }
+    if (!servo_active_ || !target_ || !trackpad_ || !frame_due(now)) { return; }
     std::int32_t x = 0, y = 0;
-    std::uint64_t sequence = 0U;
+    bool visible = true;
     {
         std::lock_guard lock(mutex_);
         x = cursor_x_;
         y = cursor_y_;
-        sequence = cursor_sequence_;
+        visible = cursor_visible_;
     }
-    if (step_pending_) {
-        const auto waited = now - step_time_;
-        if (waited < servo_settle || (sequence == step_sequence_ && waited < servo_patience)) { return; }
-        gestures_.observe(x - step_cursor_x_, y - step_cursor_y_);
-        step_pending_ = false;
-    }
-    if (++servo_target_steps_ > servo_steps_per_target) {
-        servo_active_ = false;  // no way there (a target the pointer cannot reach); wait for a new one
+    if (!visible) {
+        // Nothing to steer on: the next movement is replayed instead.
+        servo_active_ = false;
+        window_open_ = false;
         return;
     }
-    const auto frames = gestures_.step_toward(target_->first, target_->second, x, y);
+    if (!window_open_) {
+        window_open_ = true;
+        window_start_ = now;
+        window_cursor_x_ = x;
+        window_cursor_y_ = y;
+        window_dx_ = window_dy_ = 0.0;
+    } else if (now - window_start_ >= servo_window) {
+        const auto moved = std::hypot(static_cast<double>(x - window_cursor_x_), static_cast<double>(y - window_cursor_y_));
+        const auto travel = std::hypot(window_dx_, window_dy_);
+        if (travel >= still_window_units) {
+            if (moved < 1.0) {
+                if (++still_windows_ >= still_windows_limit) {
+                    open_loop_ = true;
+                    servo_active_ = false;
+                    window_open_ = false;
+                    std::cerr << "QSM_DIRECT_CONSOLE_INPUT pointer=open-loop (the guest's pointer position did not "
+                                 "follow the clickpad for " << still_windows_ << " windows)\n" << std::flush;
+                    std::lock_guard lock(mutex_);
+                    stats_.open_loop = true;
+                    return;
+                }
+            } else {
+                still_windows_ = 0;
+                gestures_.observe(travel, moved);
+            }
+        }
+        window_start_ = now;
+        window_cursor_x_ = x;
+        window_cursor_y_ = y;
+        window_dx_ = window_dy_ = 0.0;
+    }
+    const auto frames = gestures_.tick_toward(target_->first, target_->second, x, y);
     if (frames.empty()) {
         servo_active_ = false;
+        window_open_ = false;
         return;
     }
     write_frames(frames);
-    step_pending_ = true;
-    step_sequence_ = sequence;
-    step_cursor_x_ = x;
-    step_cursor_y_ = y;
-    step_time_ = now;
-    last_pointer_activity_ = now;
+    last_pointer_activity_ = Clock::now();
     std::lock_guard lock(mutex_);
     ++stats_.servo_steps;
 }
 
 void ConsoleInputDevices::converge(Clock::time_point deadline) {
-    while (servo_active_) {
+    for (;;) {
         const auto now = Clock::now();
         if (now >= deadline) { return; }
-        servo(now);
-        if (!servo_active_) { return; }
+        if (servo_active_) { servo(now); }
+        else if (gestures_.travel_pending()) { pointer_ticks(now); }
+        else { return; }
         std::unique_lock lock(mutex_);
-        const auto sequence = cursor_sequence_;
-        wake_.wait_until(lock, std::min(deadline, Clock::now() + 5ms),
-                         [&] { return cursor_sequence_ != sequence || stopping_; });
+        wake_.wait_until(lock, std::min(deadline, written_at_ + gestures_.config().frame_interval),
+                         [&] { return stopping_; });
+        if (stopping_) { return; }
+    }
+}
+
+void ConsoleInputDevices::pointer_ticks(Clock::time_point now) {
+    if (!trackpad_ || !frame_due(now)) { return; }
+    if (servo_active_) {
+        servo(now);
+    } else if (gestures_.travel_pending()) {
+        write_frames(gestures_.tick_travel());
+        last_pointer_activity_ = Clock::now();
+    } else if (gestures_.scroll_pending()) {
+        write_frames(gestures_.tick_scroll());
+        last_scroll_ = Clock::now();
     }
 }
 
 void ConsoleInputDevices::idle(Clock::time_point now) {
     if (gestures_.scrolling()) {
-        if (now - last_scroll_ >= scroll_lift_after) { write_frames(gestures_.lift()); }
+        if (!gestures_.scroll_pending() && now - last_scroll_ >= scroll_lift_after) { write_frames(gestures_.lift()); }
         return;
     }
-    if (gestures_.touching() && !gestures_.pressed() && !servo_active_ &&
+    if (gestures_.touching() && !gestures_.pressed() && !servo_active_ && !gestures_.travel_pending() &&
         now - last_pointer_activity_ >= pointer_lift_after) {
         write_frames(gestures_.lift());
     }
@@ -384,19 +438,23 @@ void ConsoleInputDevices::run() noexcept {
             bool stopping = false;
             {
                 std::unique_lock lock(mutex_);
-                const auto busy = servo_active_ || gestures_.touching();
-                const auto wait = servo_active_ ? 5ms : 50ms;
+                const bool moving = servo_active_ || gestures_.travel_pending() || gestures_.scroll_pending();
                 if (queue_.empty() && !stopping_) {
-                    if (busy) { wake_.wait_for(lock, wait); }
-                    else { wake_.wait(lock, [&] { return !queue_.empty() || stopping_; }); }
+                    if (moving) {
+                        wake_.wait_until(lock, written_at_ + gestures_.config().frame_interval);
+                    } else if (gestures_.touching()) {
+                        wake_.wait_for(lock, 50ms);
+                    } else {
+                        wake_.wait(lock, [&] { return !queue_.empty() || stopping_; });
+                    }
                 }
                 commands.swap(queue_);
                 stopping = stopping_;
             }
             for (const auto& command : commands) { execute(command); }
             const auto now = Clock::now();
-            servo(now);
-            idle(now);
+            pointer_ticks(now);
+            idle(Clock::now());
             if (stopping) { break; }
         }
         // Nothing stays pressed in the guest after the console goes.

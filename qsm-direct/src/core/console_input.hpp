@@ -12,6 +12,7 @@
 // the clickpad gestures.
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -38,22 +39,33 @@ struct TrackpadFrame {
     friend bool operator==(const TrackpadFrame&, const TrackpadFrame&) = default;
 };
 
-// The console pointer as fingers on a clickpad.
+// A frame and the least time since the frame before it.  macOS's trackpad
+// stack reads fingers in time, not in events: a touch that moves at once, or
+// frames that arrive together, hardly move its pointer.
+struct TimedFrame {
+    TrackpadFrame frame;
+    std::chrono::milliseconds gap {};
+};
+
+// The console pointer as a finger on a clickpad, moved the way the guest's
+// trackpad stack accepts (osx-over-proxmox's measured recipe, 2026-12-19):
+// a touch rests 30 ms before it moves, then moves at most `step_units` per
+// frame with a frame every 8 ms, rests 30 ms before it lifts, and the next
+// touch comes 120 ms after a lift.  A longer way is more frames, not larger
+// ones.  The finger stays down while the pointer moves and lifts when idle,
+// or near an edge to land again on the side with room.
 //
-// macOS moves its pointer relatively from a trackpad, with its own
-// acceleration, while the console wants the pointer where the browser
-// points.  With the guest's cursor position (Display1 MouseSet) every step
-// moves the finger by the remaining distance times a gain in surface units
-// per guest pixel; observe() updates that gain from how far the cursor
-// actually went, so the pointer converges on the target whatever the guest's
-// tracking speed.  Without the position, move_by() replays the browser's own
-// movement with the current gain (open loop).
+// macOS moves its pointer relatively, with its own acceleration, while the
+// console wants it where the browser points.  With the guest's pointer
+// position (Display1 MouseSet) each frame moves the finger toward the target
+// by the remaining distance times a gain (surface units per guest pixel) and
+// a share small enough for the position's lag; observe() corrects the gain
+// from how far the pointer actually went.  Without the position, add_travel()
+// replays the browser's own movement with the current gain (open loop).
 //
-// A click is the clickpad button under one finger, a secondary click the
-// button under two (macOS's default "click with two fingers"), a wheel step
-// a two-finger drag.  A finger near an edge is lifted and put down again in
-// the middle, as a person does on a real pad; during a press it stays at the
-// edge instead, so a drag is not dropped.
+// A click is the clickpad button under one finger (pressed 50 ms after the
+// last frame, released 80 ms later), a secondary click the button under two
+// (macOS's default), a wheel step a two-finger drag with the content.
 class TrackpadGestures {
 public:
     struct Config {
@@ -61,35 +73,51 @@ public:
         std::int32_t width {3528};
         std::int32_t height {2006};
         double initial_gain {3.0};
-        double min_gain {0.25};
-        double max_gain {40.0};
-        // Share of the remaining distance one step covers: below 1 so a
-        // gain estimated at another speed does not overshoot.
-        double step_share {0.8};
-        std::int32_t max_step {400};
+        double min_gain {0.8};
+        double max_gain {12.0};
+        // Share of the remaining distance one 8 ms frame covers: small, so
+        // the pointer position's lag of a few frames does not overshoot.
+        double share {0.12};
+        // The most one 8 ms frame moves a finger (48 units: 1.5 mm, a brisk finger).
+        std::int32_t step_units {48};
         std::int32_t margin {250};
         std::int32_t scroll_units {60};
         std::int32_t finger_gap {500};
+        std::chrono::milliseconds frame_interval {8};
+        std::chrono::milliseconds touch_dwell {30};
+        std::chrono::milliseconds lift_hold {30};
+        std::chrono::milliseconds lift_pause {120};
+        std::chrono::milliseconds press_after {50};
+        std::chrono::milliseconds release_after {80};
     };
 
     TrackpadGestures() noexcept : TrackpadGestures(Config {}) {}
     explicit TrackpadGestures(Config config) noexcept;
 
-    // One step toward the target from the cursor's position, both in guest
-    // pixels; empty when the cursor is within a pixel of it.
-    [[nodiscard]] std::vector<TrackpadFrame> step_toward(std::int32_t target_x, std::int32_t target_y,
-                                                         std::int32_t cursor_x, std::int32_t cursor_y);
-    // Open loop: a pointer movement of dx, dy guest pixels.
-    [[nodiscard]] std::vector<TrackpadFrame> move_by(std::int32_t dx, std::int32_t dy);
-    // How far the cursor moved after the last step; updates the gain.
-    void observe(std::int32_t cursor_dx, std::int32_t cursor_dy) noexcept;
-    [[nodiscard]] std::vector<TrackpadFrame> button(bool secondary, bool down);
+    // One frame toward the target from the pointer's position, both in guest
+    // pixels (with the touch first when no finger is down); empty when the
+    // pointer is within a pixel of it.
+    [[nodiscard]] std::vector<TimedFrame> tick_toward(std::int32_t target_x, std::int32_t target_y,
+                                                      std::int32_t cursor_x, std::int32_t cursor_y);
+    // Open loop: a browser movement of dx, dy guest pixels to replay ...
+    void add_travel(std::int32_t dx, std::int32_t dy) noexcept;
+    // ... one frame of it at a time; empty when nothing is left.
+    [[nodiscard]] std::vector<TimedFrame> tick_travel();
+    [[nodiscard]] bool travel_pending() const noexcept;
+    // How far the finger went (units, net) and the pointer went (pixels, net)
+    // over a window of frames: corrects the gain.  Net, not path: a pointer
+    // that swings about its target moves the finger a lot and gets nowhere.
+    void observe(double finger_units, double cursor_pixels) noexcept;
+
+    [[nodiscard]] std::vector<TimedFrame> button(bool secondary, bool down);
     // Browser wheel steps: positive vertical scrolls down, positive
     // horizontal scrolls right (the browser's deltaY/deltaX signs).
-    [[nodiscard]] std::vector<TrackpadFrame> scroll(std::int32_t vertical, std::int32_t horizontal);
+    void scroll(std::int32_t vertical, std::int32_t horizontal) noexcept;
+    [[nodiscard]] std::vector<TimedFrame> tick_scroll();
+    [[nodiscard]] bool scroll_pending() const noexcept;
     // All fingers off (an idle pointer, the end of a scroll).  A held button
     // is released first.
-    [[nodiscard]] std::vector<TrackpadFrame> lift();
+    [[nodiscard]] std::vector<TimedFrame> lift();
 
     [[nodiscard]] bool touching() const noexcept { return count_ != 0U; }
     [[nodiscard]] bool scrolling() const noexcept { return scrolling_; }
@@ -99,10 +127,11 @@ public:
 
 private:
     [[nodiscard]] TrackpadFrame frame() const noexcept;
-    void put_down(std::vector<TrackpadFrame>& frames, std::uint8_t fingers);
-    void move_fingers(std::int32_t dx, std::int32_t dy, std::vector<TrackpadFrame>& frames);
-    void end_scroll(std::vector<TrackpadFrame>& frames);
-    [[nodiscard]] std::int32_t units(double pixels) const noexcept;
+    void push(std::vector<TimedFrame>& frames, std::chrono::milliseconds gap);
+    void lift_into(std::vector<TimedFrame>& frames);
+    // A touch of `fingers` placed so that a way of (dx, dy) units fits.
+    void touch(std::vector<TimedFrame>& frames, std::uint8_t fingers, std::int32_t dx, std::int32_t dy);
+    void move(std::vector<TimedFrame>& frames, std::int32_t dx, std::int32_t dy, std::uint8_t fingers);
 
     Config config_;
     std::array<TrackpadContact, 2> contacts_ {};
@@ -110,10 +139,12 @@ private:
     bool button_ {false};
     bool secondary_ {false};
     bool scrolling_ {false};
+    bool rested_ {false};      // the touch has rested touch_dwell before moving
+    bool lifted_ {false};      // the last frame was a lift
     std::int32_t next_id_ {1};
     double gain_ {};
-    std::int32_t last_step_x_ {};
-    std::int32_t last_step_y_ {};
+    double travel_x_ {}, travel_y_ {};
+    double scroll_x_ {}, scroll_y_ {};
 };
 
 }  // namespace qmdp

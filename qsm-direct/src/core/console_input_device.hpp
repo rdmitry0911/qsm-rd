@@ -69,8 +69,9 @@ public:
     void point(std::int32_t x, std::int32_t y);
     void button(std::uint8_t qemu_button, bool down);
     void scroll(std::int32_t vertical, std::int32_t horizontal);
-    // Display thread: the guest's pointer position (Display1 MouseSet).
-    void cursor(std::int32_t x, std::int32_t y);
+    // Display thread: the guest's pointer position (Display1 MouseSet).  A
+    // hidden pointer's position means nothing (macOS hides it while typing).
+    void cursor(std::int32_t x, std::int32_t y, bool visible = true);
 
     struct Stats {
         std::uint64_t keys {};
@@ -79,6 +80,9 @@ public:
         std::uint64_t servo_steps {};
         bool keyboard_attached {};
         bool trackpad_attached {};
+        // The guest's pointer did not follow the clickpad: the browser's
+        // movement is replayed instead of steering onto its position.
+        bool open_loop {};
     };
     [[nodiscard]] Stats stats() const;
 
@@ -92,13 +96,16 @@ private:
 
     void run() noexcept;
     void execute(const Command& command);
+    // One pointer frame toward the target, when one is due.
     void servo(Clock::time_point now);
     void converge(Clock::time_point deadline);
+    void pointer_ticks(Clock::time_point now);
     void idle(Clock::time_point now);
-    void write_frames(const std::vector<TrackpadFrame>& frames);
+    void write_frames(const std::vector<TimedFrame>& frames);
     void write_key(std::uint16_t code, bool down);
     bool attached(bool keyboard);
     void note_attachment(bool keyboard, bool now);
+    [[nodiscard]] bool frame_due(Clock::time_point now) const noexcept;
 
     UniqueFd keyboard_;
     UniqueFd trackpad_;
@@ -118,21 +125,27 @@ private:
     std::int32_t cursor_x_ {};
     std::int32_t cursor_y_ {};
     std::uint64_t cursor_sequence_ {};
+    bool cursor_visible_ {true};
 
     // Thread state.
     TrackpadFrame written_ {};
+    Clock::time_point written_at_ {};
+    int slot_ {-1};
     std::unordered_set<std::uint16_t> held_keys_;
     std::array<bool, 3> held_buttons_ {};
     std::optional<std::pair<std::int32_t, std::int32_t>> target_;
     std::optional<std::pair<std::int32_t, std::int32_t>> last_point_;
     bool servo_active_ {false};
-    int servo_target_steps_ {};
-    int slot_ {-1};
-    bool step_pending_ {false};
-    std::uint64_t step_sequence_ {};
-    std::int32_t step_cursor_x_ {};
-    std::int32_t step_cursor_y_ {};
-    Clock::time_point step_time_ {};
+    bool open_loop_ {false};
+    // A window of servo frames: finger travel against how far the guest's
+    // pointer went, for the gain and to notice a position that never moves.
+    bool window_open_ {false};
+    Clock::time_point window_start_ {};
+    std::int32_t window_cursor_x_ {};
+    std::int32_t window_cursor_y_ {};
+    double window_dx_ {};
+    double window_dy_ {};
+    int still_windows_ {};
     Clock::time_point last_pointer_activity_ {};
     Clock::time_point last_scroll_ {};
     struct AttachmentCache {

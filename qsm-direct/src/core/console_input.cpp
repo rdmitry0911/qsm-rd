@@ -8,6 +8,8 @@ namespace qmdp {
 
 namespace {
 
+using namespace std::chrono_literals;
+
 // keycodemapdb (QEMU's subprojects/keycodemapdb/data/keymaps.csv): the Linux
 // keycode of each AT set 1 code, indexed by QEMU's number for it.  0x54 and
 // 0xb7 are both SysRq/Print: QEMU sends either for the browser's PrintScreen.
@@ -54,25 +56,54 @@ TrackpadFrame TrackpadGestures::frame() const noexcept {
     return result;
 }
 
-std::int32_t TrackpadGestures::units(double pixels) const noexcept {
-    return static_cast<std::int32_t>(std::lround(pixels));
+void TrackpadGestures::push(std::vector<TimedFrame>& frames, std::chrono::milliseconds gap) {
+    frames.push_back({frame(), gap});
+    lifted_ = count_ == 0U;
 }
 
-void TrackpadGestures::put_down(std::vector<TrackpadFrame>& frames, std::uint8_t fingers) {
-    const auto x = config_.width / 2, y = config_.height / 2;
+void TrackpadGestures::lift_into(std::vector<TimedFrame>& frames) {
+    if (button_) {
+        button_ = false;
+        push(frames, config_.release_after);
+    }
+    secondary_ = false;
+    scrolling_ = false;
+    if (count_ != 0U) {
+        count_ = 0U;
+        contacts_ = {};
+        push(frames, config_.lift_hold);
+    }
+    rested_ = false;
+}
+
+void TrackpadGestures::touch(std::vector<TimedFrame>& frames, std::uint8_t fingers, std::int32_t dx,
+                             std::int32_t dy) {
+    // Land where the whole way ahead fits: half of it before the middle.
+    const auto half_gap = fingers == 2U ? config_.finger_gap / 2 : 0;
+    const auto start = [&](std::int32_t size, std::int32_t way, std::int32_t inset) {
+        const auto low = config_.margin + inset, high = size - config_.margin - inset - 1;
+        return std::clamp(size / 2 - way / 2, low, std::max(low, high));
+    };
+    const auto x = start(config_.width, dx, half_gap), y = start(config_.height, dy, 0);
     if (fingers == 2U) {
-        contacts_[0] = {next_id_++, x - config_.finger_gap / 2, y};
-        contacts_[1] = {next_id_++, x + config_.finger_gap / 2, y};
+        contacts_[0] = {next_id_++, x - half_gap, y};
+        contacts_[1] = {next_id_++, x + half_gap, y};
     } else {
         contacts_[0] = {next_id_++, x, y};
         contacts_[1] = {};
     }
     if (next_id_ > 0xffff) { next_id_ = 1; }
     count_ = fingers;
-    frames.push_back(frame());
+    rested_ = false;
+    push(frames, lifted_ ? config_.lift_pause : std::chrono::milliseconds {0});
 }
 
-void TrackpadGestures::move_fingers(std::int32_t dx, std::int32_t dy, std::vector<TrackpadFrame>& frames) {
+void TrackpadGestures::move(std::vector<TimedFrame>& frames, std::int32_t dx, std::int32_t dy,
+                            std::uint8_t fingers) {
+    if (count_ != fingers) {
+        if (count_ != 0U) { lift_into(frames); }
+        touch(frames, fingers, dx, dy);
+    }
     const auto inside = [&](const TrackpadContact& contact) {
         const auto x = contact.x + dx, y = contact.y + dy;
         return x >= config_.margin && x < config_.width - config_.margin &&
@@ -80,139 +111,144 @@ void TrackpadGestures::move_fingers(std::int32_t dx, std::int32_t dy, std::vecto
     };
     bool fits = true;
     for (std::uint8_t index = 0U; index < count_; ++index) { fits = fits && inside(contacts_[index]); }
-    if (!fits) {
-        if (button_) {
-            // A drag keeps its finger: it goes as far as the surface allows.
-            for (std::uint8_t index = 0U; index < count_; ++index) {
-                auto& contact = contacts_[index];
-                contact.x = std::clamp(contact.x + dx, 0, config_.width - 1);
-                contact.y = std::clamp(contact.y + dy, 0, config_.height - 1);
-            }
-            frames.push_back(frame());
-            return;
-        }
-        const auto fingers = count_;
-        count_ = 0U;
-        frames.push_back(frame());
-        put_down(frames, fingers);
+    if (!fits && !button_) {
+        // Near an edge: lift, and land again with room ahead.
+        const bool scroll = scrolling_;
+        lift_into(frames);
+        touch(frames, fingers, dx * 64, dy * 64);
+        scrolling_ = scroll;
     }
     for (std::uint8_t index = 0U; index < count_; ++index) {
-        contacts_[index].x += dx;
-        contacts_[index].y += dy;
+        auto& contact = contacts_[index];
+        // A drag keeps its finger: it goes as far as the surface allows.
+        contact.x = std::clamp(contact.x + dx, 0, config_.width - 1);
+        contact.y = std::clamp(contact.y + dy, 0, config_.height - 1);
     }
-    frames.push_back(frame());
+    push(frames, rested_ ? config_.frame_interval : config_.touch_dwell);
+    rested_ = true;
 }
 
-void TrackpadGestures::end_scroll(std::vector<TrackpadFrame>& frames) {
-    if (!scrolling_) { return; }
-    scrolling_ = false;
-    if (count_ != 0U) {
-        count_ = 0U;
-        frames.push_back(frame());
-    }
-}
-
-std::vector<TrackpadFrame> TrackpadGestures::step_toward(std::int32_t target_x, std::int32_t target_y,
-                                                         std::int32_t cursor_x, std::int32_t cursor_y) {
-    std::vector<TrackpadFrame> frames;
+std::vector<TimedFrame> TrackpadGestures::tick_toward(std::int32_t target_x, std::int32_t target_y,
+                                                      std::int32_t cursor_x, std::int32_t cursor_y) {
+    std::vector<TimedFrame> frames;
     const auto ex = target_x - cursor_x, ey = target_y - cursor_y;
-    if (std::abs(ex) <= 1 && std::abs(ey) <= 1) {
-        last_step_x_ = last_step_y_ = 0;
-        return frames;
+    if (std::abs(ex) <= 1 && std::abs(ey) <= 1) { return frames; }
+    if (scrolling_) { lift_into(frames); }
+    if (count_ == 0U) {
+        touch(frames, 1U, static_cast<std::int32_t>(std::lround(ex * gain_)),
+              static_cast<std::int32_t>(std::lround(ey * gain_)));
     }
-    end_scroll(frames);
-    const auto share = gain_ * config_.step_share;
-    const auto ux = clamp_step(ex * share, config_.max_step, ex);
-    const auto uy = clamp_step(ey * share, config_.max_step, ey);
-    if (count_ == 0U) { put_down(frames, 1U); }
-    move_fingers(ux, uy, frames);
-    last_step_x_ = ux;
-    last_step_y_ = uy;
+    const auto share = gain_ * config_.share;
+    move(frames, clamp_step(ex * share, config_.step_units, ex), clamp_step(ey * share, config_.step_units, ey), 1U);
     return frames;
 }
 
-std::vector<TrackpadFrame> TrackpadGestures::move_by(std::int32_t dx, std::int32_t dy) {
-    std::vector<TrackpadFrame> frames;
-    last_step_x_ = last_step_y_ = 0;
-    if (dx == 0 && dy == 0) { return frames; }
-    end_scroll(frames);
-    const auto ux = clamp_step(dx * gain_, config_.max_step, dx);
-    const auto uy = clamp_step(dy * gain_, config_.max_step, dy);
-    if (count_ == 0U) { put_down(frames, 1U); }
-    move_fingers(ux, uy, frames);
+void TrackpadGestures::add_travel(std::int32_t dx, std::int32_t dy) noexcept {
+    travel_x_ += dx * gain_;
+    travel_y_ += dy * gain_;
+}
+
+bool TrackpadGestures::travel_pending() const noexcept {
+    return std::abs(travel_x_) >= 1.0 || std::abs(travel_y_) >= 1.0;
+}
+
+std::vector<TimedFrame> TrackpadGestures::tick_travel() {
+    std::vector<TimedFrame> frames;
+    if (!travel_pending()) { return frames; }
+    if (scrolling_) { lift_into(frames); }
+    if (count_ == 0U) {
+        touch(frames, 1U, static_cast<std::int32_t>(std::lround(travel_x_)),
+              static_cast<std::int32_t>(std::lround(travel_y_)));
+    }
+    const auto ux = std::clamp(static_cast<std::int32_t>(std::lround(travel_x_)), -config_.step_units,
+                               config_.step_units);
+    const auto uy = std::clamp(static_cast<std::int32_t>(std::lround(travel_y_)), -config_.step_units,
+                               config_.step_units);
+    travel_x_ -= ux;
+    travel_y_ -= uy;
+    move(frames, ux, uy, 1U);
     return frames;
 }
 
-void TrackpadGestures::observe(std::int32_t cursor_dx, std::int32_t cursor_dy) noexcept {
-    const auto step = std::hypot(static_cast<double>(last_step_x_), static_cast<double>(last_step_y_));
-    const auto moved = std::hypot(static_cast<double>(cursor_dx), static_cast<double>(cursor_dy));
-    last_step_x_ = last_step_y_ = 0;
-    if (step < 8.0 || moved < 2.0) { return; }
-    gain_ = std::clamp(0.5 * gain_ + 0.5 * (step / moved), config_.min_gain, config_.max_gain);
+void TrackpadGestures::observe(double finger_units, double cursor_pixels) noexcept {
+    if (finger_units < 40.0 || cursor_pixels < 4.0) { return; }
+    gain_ = std::clamp(0.7 * gain_ + 0.3 * (finger_units / cursor_pixels), config_.min_gain, config_.max_gain);
 }
 
-std::vector<TrackpadFrame> TrackpadGestures::button(bool secondary, bool down) {
-    std::vector<TrackpadFrame> frames;
+std::vector<TimedFrame> TrackpadGestures::button(bool secondary, bool down) {
+    std::vector<TimedFrame> frames;
     if (down) {
         if (button_) { return frames; }
-        end_scroll(frames);
-        if (count_ == 0U) { put_down(frames, 1U); }
-        if (secondary) {
+        if (scrolling_) { lift_into(frames); }
+        if (count_ == 0U) { touch(frames, 1U, 0, 0); }
+        if (secondary && count_ == 1U) {
             // The second finger beside the first, on the side with room.
-            const auto toward_middle = contacts_[0].x < config_.width / 2 ? config_.finger_gap : -config_.finger_gap;
-            contacts_[1] = {next_id_++, contacts_[0].x + toward_middle, contacts_[0].y};
+            const auto beside = contacts_[0].x < config_.width / 2 ? config_.finger_gap : -config_.finger_gap;
+            contacts_[1] = {next_id_++, contacts_[0].x + beside, contacts_[0].y};
             if (next_id_ > 0xffff) { next_id_ = 1; }
             count_ = 2U;
-            frames.push_back(frame());
+            push(frames, rested_ ? config_.frame_interval : config_.touch_dwell);
+            rested_ = true;
         }
         button_ = true;
-        secondary_ = secondary;
-        frames.push_back(frame());
+        secondary_ = secondary && count_ == 2U;
+        push(frames, config_.press_after);
+        rested_ = true;
         return frames;
     }
     if (!button_) { return frames; }
     button_ = false;
-    frames.push_back(frame());
+    push(frames, config_.release_after);
     if (secondary_ && count_ == 2U) {
         count_ = 1U;
         contacts_[1] = {};
-        frames.push_back(frame());
+        push(frames, config_.press_after);
     }
     secondary_ = false;
     return frames;
 }
 
-std::vector<TrackpadFrame> TrackpadGestures::scroll(std::int32_t vertical, std::int32_t horizontal) {
-    std::vector<TrackpadFrame> frames;
-    if ((vertical == 0 && horizontal == 0) || button_) { return frames; }
-    if (!scrolling_) {
-        if (count_ != 0U) {
-            count_ = 0U;
-            frames.push_back(frame());
-        }
-        put_down(frames, 2U);
-        scrolling_ = true;
-    }
+void TrackpadGestures::scroll(std::int32_t vertical, std::int32_t horizontal) noexcept {
+    if (button_) { return; }
     // Fingers move with the content, as on a Mac's trackpad with natural
     // scrolling: scrolling down (deltaY > 0) moves them up.
-    move_fingers(-horizontal * config_.scroll_units, -vertical * config_.scroll_units, frames);
+    scroll_x_ -= static_cast<double>(horizontal) * config_.scroll_units;
+    scroll_y_ -= static_cast<double>(vertical) * config_.scroll_units;
+}
+
+bool TrackpadGestures::scroll_pending() const noexcept {
+    return std::abs(scroll_x_) >= 1.0 || std::abs(scroll_y_) >= 1.0;
+}
+
+std::vector<TimedFrame> TrackpadGestures::tick_scroll() {
+    std::vector<TimedFrame> frames;
+    if (!scroll_pending()) { return frames; }
+    if (button_) {
+        scroll_x_ = scroll_y_ = 0.0;
+        return frames;
+    }
+    if (!scrolling_ || count_ != 2U) {
+        if (count_ != 0U) { lift_into(frames); }
+        touch(frames, 2U, static_cast<std::int32_t>(std::lround(scroll_x_)),
+              static_cast<std::int32_t>(std::lround(scroll_y_)));
+        scrolling_ = true;
+    }
+    const auto ux = std::clamp(static_cast<std::int32_t>(std::lround(scroll_x_)), -config_.step_units,
+                               config_.step_units);
+    const auto uy = std::clamp(static_cast<std::int32_t>(std::lround(scroll_y_)), -config_.step_units,
+                               config_.step_units);
+    scroll_x_ -= ux;
+    scroll_y_ -= uy;
+    move(frames, ux, uy, 2U);
+    scrolling_ = true;
     return frames;
 }
 
-std::vector<TrackpadFrame> TrackpadGestures::lift() {
-    std::vector<TrackpadFrame> frames;
-    if (button_) {
-        button_ = false;
-        frames.push_back(frame());
-    }
-    secondary_ = false;
-    scrolling_ = false;
-    if (count_ != 0U) {
-        count_ = 0U;
-        contacts_ = {};
-        frames.push_back(frame());
-    }
-    last_step_x_ = last_step_y_ = 0;
+std::vector<TimedFrame> TrackpadGestures::lift() {
+    std::vector<TimedFrame> frames;
+    lift_into(frames);
+    travel_x_ = travel_y_ = 0.0;
+    scroll_x_ = scroll_y_ = 0.0;
     return frames;
 }
 
