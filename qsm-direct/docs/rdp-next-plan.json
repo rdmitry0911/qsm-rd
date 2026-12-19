@@ -605,7 +605,7 @@
   "full_screen_narrow": "docs/rdp-full-screen-narrow-20261105.json",
   "exact_ui_default_decision": "User decision 2026-11-05: exact UI and video regions are on by default; the user's checkbox and node settings can turn them off.",
   "deployment": "docs/rdp-deployment-exp252-20261219.json",
-  "publication": "docs/rdp-publication-exp242-20261118.json",
+  "publication": "docs/rdp-publication-exp252-20261219.json",
   "file_manager": {
    "state": "Published as exp223 on 2026-11-07. See docs/rdp-publication-exp223-20261107.json.",
    "records": [
@@ -617,13 +617,7 @@
   "nodes_17_and_240": "0.4.0+stock4.14~exp252 since 2026-12-19 with pve-ui-overlays 0.1.1 and qdev-host 0.6.8, gateway enabled on both.",
   "deployment_exp229": "docs/rdp-deployment-exp229-20261108.json",
   "deployment_exp231": "docs/rdp-deployment-exp231-20261108.json",
-  "next_release": {
-   "version": "0.4.0+stock4.14~exp252",
-   "source_commit": "90ddd365546c2859fd6282208f4bb8c61e261f3d",
-   "what": "exp251 (exp250 with main's SCTP fix and the launcher hooks) plus the physical-screen and panel display profiles, the console's own input devices, guest pointer images up to 128 pixels and direct V4L2 encoders. exp251 itself was never installed or published.",
-   "state": "Installed on the three nodes on 2026-12-19 and published the same day by the user's command.",
-   "checks": "CTest 46/46, 688 Python tests in 30 files (303 bridge), standalone 33/33, Node 18; local APT verify.py all PASS (143 packages); APT simulation: exp250->exp252 and exp242->exp252 four upgrades, exp252->exp242 four downgrades, nothing removed."
-  }
+  "next_release": null
  },
  "deployment_nodes": [
   "192.168.64.20",

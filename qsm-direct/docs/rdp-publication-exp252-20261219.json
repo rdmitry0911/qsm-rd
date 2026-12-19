@@ -1,0 +1,44 @@
+{
+ "date": "2026-12-19",
+ "status": "published at the user's command (install on the three nodes first, then publish)",
+ "version": "0.4.0+stock4.14~exp252",
+ "release": "https://github.com/rdmitry0911/qsm-rd/releases/tag/v0.4.0-qsm-direct-20261219-stock4.14-exp252",
+ "apt_repository": "https://rdmitry0911.github.io/qsm-rd/",
+ "main_release_commit": "43270cb",
+ "package_source_commit": "90ddd365546c2859fd6282208f4bb8c61e261f3d",
+ "tag": "v0.4.0-qsm-direct-20261219-stock4.14-exp252 (annotated, on the package source commit)",
+ "workflow_run": 50532631254,
+ "workflow_conclusion": "success",
+ "what": "exp251's content (resize per drag, active console sizes a shared display, refused sizes final, OVMF keeps i8042, full-plane codec target, exact-size codec probe, external Display1 with QSM sound, main's aiortc 1.11 SCTP ordered-delivery fix, launcher hooks) plus a physical screen keeping its mode and the panel profile, the console's own uinput keyboard and clickpad, guest pointer images up to 128 pixels and direct V4L2 encoders. exp251 was prepared but never installed or published.",
+ "checks_before_publication": {
+  "build_archive_comparison": {
+   "regular_files": 1476,
+   "mismatches": 0,
+   "sha256": "31eccf97cd4c14243e8731fabb4efe596a16f71f9242e5895f0a4031993c18d0"
+  },
+  "guest_packages": "qsm-console-guest, qsm-desktop-agent and qsm-qt-input-geometry have exp242's payload file for file",
+  "ctest": "46/46",
+  "python": "688 tests in 30 files (303 bridge, aiortc 1.11.0)",
+  "standalone": "33/33",
+  "node": 18,
+  "apt_local": "verify.py all PASS on a throwaway-key site (143 packages)",
+  "apt_simulation": "exp250->exp252 and exp242->exp252: 4 upgraded, 0 removed; exp252->exp242: 4 downgraded, 0 removed",
+  "nodes": "installed on 172.16.16.17, 192.168.64.20 and 10.30.0.240 at 19:50-19:51 UTC: idle, no error line, haproxy and QEMU unchanged; read-only consoles of VM 103 and VM 118 on VA-API H.264 (docs/rdp-deployment-exp252-20261219.json)",
+  "assets": "21 files, SHA256SUMS signed by BA99528182B7EADD0199B6986A09741B1DBEAEF2, downloaded back from the release and verified; secret scan of 1489 non-deb files: 0 matches"
+ },
+ "checks_after_publication": {
+  "verify_py_url": [
+   "PASS: explicit signed Valid-Until with 30-day metadata lifetime",
+   "PASS: signed APT update, no authentication warnings",
+   "PASS: real APT download and SHA256 verification of all 143 packages",
+   "PASS: only 11 allowlisted QSM packages, no Proxmox replacements",
+   "PASS: APT rejects tampered InRelease",
+   "PASS: APT rejects a modified deb with signed indexes unchanged"
+  ],
+  "inrelease": "good signature, Date 2026-12-19T19:56:42Z, Valid-Until 2027-01-18",
+  "page": "Current preview: 0.4.0+stock4.14~exp252",
+  "packages_index": "seven exp252 entries",
+  "release_asset_added": "APT-VERIFY.txt (the live check)"
+ },
+ "forum": "Text in upstream/forum-stock4.14-exp252-update-2026-12-19.txt, to be posted from the user's account."
+}

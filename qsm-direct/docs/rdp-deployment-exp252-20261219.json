@@ -1,7 +1,7 @@
 {
  "date": "2026-12-19",
  "recorded": "2026-12-19, from the deploy logs in /root/qsm-exp252-install-20261219 on each node",
- "status": "installed on the three nodes; published the same day (see the publication record)",
+ "status": "installed on the three nodes; published the same day (docs/rdp-publication-exp252-20261219.json)",
  "version": "0.4.0+stock4.14~exp252",
  "source_commit": "90ddd365546c2859fd6282208f4bb8c61e261f3d",
  "branch": "main",
