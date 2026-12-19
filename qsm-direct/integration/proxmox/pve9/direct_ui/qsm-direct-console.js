@@ -7373,7 +7373,11 @@
                 if (message.result === 'unsupported') {
                     resizeUnsupported = true;
                     refusedResizeSize = '';
-                    text = gettext('The guest display does not follow the window size; the picture is scaled.');
+                    // The worker's own answer for a display that drives a
+                    // physical screen: its mode is that screen's.
+                    text = message.error === 'org.qsm.Direct.Error.PhysicalDisplay'
+                        ? gettext('The guest display is a physical screen and keeps its size; the picture is scaled.')
+                        : gettext('The guest display does not follow the window size; the picture is scaled.');
                 } else if (message.result === 'refused' && size === lastRequestedSize) {
                     refusedResizeSize = size;
                     text = gettext('The guest display refused this window size; the picture is scaled.');

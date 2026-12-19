@@ -41,6 +41,8 @@ from browser_bridge.qsm_browser_bridge import (BrowserWebRtcBridge, BridgeError,
                                                 AdaptiveVideoRate, SharedMediaIngress, UnixInputEgress)  # noqa: E402
 from direct_guest.qsm_guest_channel import GuestChannelError, QsmGuestChannel  # noqa: E402
 from direct_terminal.qsm_file_session import FileSession, FileSessionError  # noqa: E402
+from direct_terminal.qsm_console_input import (CONSOLE_INPUT_KINDS, ConsoleInputRegistry,  # noqa: E402
+                                               console_input_name)
 from direct_guest.qsm_desktop_priority import DesktopPriority  # noqa: E402
 from direct_terminal.qsm_direct_encoder_probe import (DirectEncoderProbeError,
                                                        DirectEncoderSelection,
@@ -322,7 +324,14 @@ QDEV_HOST_UNIT_DIRECTORY = Path("/etc/qdev-host/units")
 QDEV_HOST_UNIT_MAX_BYTES = 16 * 1024
 _QDEV_VFIO_USER_SOCKET_PATTERN = re.compile(
     r"\A/run/qdev-host/([1-9][0-9]{1,8})-([A-Za-z][A-Za-z0-9_-]{0,31})/vfio\.sock\Z")
-_QDEV_UNIT_OPTIONS = ("--socket", "--display-bus", "--display-name")
+# A device with --display-p2p serves Display1 to each peer that connects to
+# that socket instead (the panel profile below); --kms puts its scanout on a
+# real screen; --plugin-args configures a device function (v-aux's console
+# input bindings are read from it).
+_QDEV_DISPLAY_P2P_PATTERN = re.compile(
+    r"\A/run/qdev-host/([1-9][0-9]{1,8})-([A-Za-z][A-Za-z0-9_-]{0,31})/display\.sock\Z")
+_QDEV_UNIT_OPTIONS = ("--socket", "--display-bus", "--display-name", "--display-p2p", "--kms", "--plugin-args")
+_QDEV_UNIT_NAME_PATTERN = re.compile(r"\A([1-9][0-9]{1,8})-([A-Za-z][A-Za-z0-9_-]{0,31})\.env\Z")
 
 
 def _qdev_host_unit_arguments(directory: Path, unit: str) -> list[str] | None:
@@ -404,18 +413,11 @@ EXTERNAL_AUDIO_DISPLAY = "dbus,p2p=yes,audiodev=qsm-direct-audio"
 _EXTERNAL_AUDIO_DISPLAY_PATTERN = re.compile(rf"(?:^|\s)-display\s+{re.escape(EXTERNAL_AUDIO_DISPLAY)}(?=\s|$)")
 
 
-def _external_display_unit(args: str, vmid: int, vm_runtime_directory: Path,
-                           unit_directory: Path) -> str | None:
-    """The one qdev-host vfio-user device of ``args`` that serves this VM's Display1 bus.
+def _qdev_display_devices(args: str) -> tuple[list[str], int, int] | None:
+    """The vfio-user sockets of ``args`` and its QSM audio displays/backends, or None.
 
-    Its unit runs ``qdev-host ... --socket <that device's vfio.sock>
-    --display-bus unix:path=<VM runtime>/VMID/qemu-display1.bus`` with no other
-    ``--display-name`` than ``org.qemu``. Any QEMU display or other display
-    adapter in ``args`` refuses the profile, and so do two such devices: both
-    would claim ``org.qemu``. The one exception is the audio-only display
-    ``-display dbus,p2p=yes,audiodev=qsm-direct-audio`` next to exactly one
-    ``-audiodev dbus,id=qsm-direct-audio``: it shows nothing (no console) and
-    is the VM's sound, which the unit relays.
+    None when ``args`` has a display of its own: a QEMU display other than
+    the audio-only one, or a display adapter.
     """
     try:
         tokens = shlex.split(args)
@@ -441,6 +443,26 @@ def _external_display_unit(args: str, vmid: int, vm_runtime_directory: Path,
             return None
         if driver == "vfio-user-pci" and path is not None:
             sockets.append(path)
+    return sockets, audio_display, audio_backend
+
+
+def _external_display_unit(args: str, vmid: int, vm_runtime_directory: Path,
+                           unit_directory: Path) -> str | None:
+    """The one qdev-host vfio-user device of ``args`` that serves this VM's Display1 bus.
+
+    Its unit runs ``qdev-host ... --socket <that device's vfio.sock>
+    --display-bus unix:path=<VM runtime>/VMID/qemu-display1.bus`` with no other
+    ``--display-name`` than ``org.qemu``. Any QEMU display or other display
+    adapter in ``args`` refuses the profile, and so do two such devices: both
+    would claim ``org.qemu``. The one exception is the audio-only display
+    ``-display dbus,p2p=yes,audiodev=qsm-direct-audio`` next to exactly one
+    ``-audiodev dbus,id=qsm-direct-audio``: it shows nothing (no console) and
+    is the VM's sound, which the unit relays.
+    """
+    scan = _qdev_display_devices(args)
+    if scan is None:
+        return None
+    sockets, audio_display, audio_backend = scan
     if audio_display > 1 or (audio_display and audio_backend != 1):
         return None  # the audio-only display names exactly QSM's one dbus audiodev
     expected_bus = f"unix:path={vm_runtime_directory}/{vmid}/qemu-display1.bus"
@@ -461,6 +483,144 @@ def _external_display_unit(args: str, vmid: int, vm_runtime_directory: Path,
             return None  # a display declaration this profile does not own
         units.append(unit)
     return units[0] if len(units) == 1 else None
+
+
+def _panel_display_unit(args: str, vmid: int, unit_directory: Path) -> tuple[str, Path] | None:
+    """The one qdev-host device of ``args`` that serves Display1 peer to peer, and its socket.
+
+    Its unit runs ``qdev-host ... --socket <that device's vfio.sock>
+    --display-p2p /run/qdev-host/<VMID>-<ID>/display.sock`` (the device's
+    own runtime directory) and joins no bus.  There is no QEMU display and
+    no bus: the terminal connects to that socket for each console.  This is
+    how a display that drives the node's screen (``--kms``) is served, as on
+    a laptop whose panel shows the guest; the console then shows the same
+    picture.  A device that joins the VM's bus (``--display-bus``) makes it
+    the external profile instead, and two peer-to-peer displays are refused.
+    """
+    scan = _qdev_display_devices(args)
+    if scan is None or scan[1] or scan[2]:
+        return None  # no audio display here: the device has no QSM bus to relay it on
+    found: list[tuple[str, Path]] = []
+    for path in scan[0]:
+        match = _QDEV_VFIO_USER_SOCKET_PATTERN.fullmatch(path)
+        if match is None or int(match.group(1)) != vmid:
+            continue
+        unit = f"{vmid}-{match.group(2)}"
+        arguments = _qdev_host_unit_arguments(unit_directory, unit)
+        if arguments is None:
+            continue
+        options = _qdev_host_option_values(arguments)
+        if options["--display-bus"]:
+            return None
+        if not options["--display-p2p"]:
+            continue
+        expected = f"/run/qdev-host/{unit}/display.sock"
+        if options["--display-p2p"] != [expected] or options["--socket"] != [path]:
+            return None  # a display declaration this profile does not own
+        found.append((unit, Path(expected)))
+    return found[0] if len(found) == 1 else None
+
+
+def _qdev_unit_physical_output(unit_directory: Path, unit: str) -> bool:
+    """The qdev-host display device scans out on a real screen (``--kms``)."""
+    arguments = _qdev_host_unit_arguments(unit_directory, unit)
+    return arguments is not None and bool(_qdev_host_option_values(arguments)["--kms"])
+
+
+def _plugin_arguments(value: str) -> dict[str, str]:
+    """A qdev-host plugin's ``key=value,...`` arguments (v-aux: a part without ``=`` continues the value before it)."""
+    result: dict[str, str] = {}
+    last: str | None = None
+    for part in value.split(","):
+        key, separator, item = part.partition("=")
+        if separator:
+            last = key.strip()
+            result[last] = item
+        elif last is not None:
+            result[last] += "," + part
+    return result
+
+
+def _qdev_device_functions(unit_directory: Path) -> list[tuple[int, str, dict[str, str]]]:
+    """(VMID, unit, plugin arguments) of every qdev-host device unit with plugin arguments."""
+    try:
+        entries = sorted(entry.name for entry in unit_directory.iterdir())
+    except OSError:
+        return []
+    result: list[tuple[int, str, dict[str, str]]] = []
+    for name in entries:
+        match = _QDEV_UNIT_NAME_PATTERN.fullmatch(name)
+        if match is None:
+            continue
+        unit = name.removesuffix(".env")
+        arguments = _qdev_host_unit_arguments(unit_directory, unit)
+        if arguments is None:
+            continue
+        values = _qdev_host_option_values(arguments)["--plugin-args"]
+        if len(values) == 1:
+            result.append((int(match.group(1)), unit, _plugin_arguments(values[0])))
+    return result
+
+
+def _console_input_declarations(unit_directory: Path, vmid: int,
+                                functions: list[tuple[int, str, dict[str, str]]] | None = None) -> set[str]:
+    """The console input devices one of this VM's device functions takes by name.
+
+    A v-aux ``backend=keyboard`` or ``backend=trackpad`` function with
+    ``match=qsm-console-<VMID>-<kind>``, ``grab=1`` (so the node itself
+    never sees the console's input) and no ``dev=`` of its own.
+    """
+    declared: set[str] = set()
+    for owner, _unit, plugin in (_qdev_device_functions(unit_directory) if functions is None else functions):
+        kind = plugin.get("backend")
+        if owner != vmid or kind not in CONSOLE_INPUT_KINDS:
+            continue
+        if (plugin.get("match") == console_input_name(vmid, kind) and plugin.get("grab") == "1" and
+                plugin.get("dev", "auto") in {"", "auto"}):
+            declared.add(kind)
+    return declared
+
+
+def _console_input_conflicts(unit_directory: Path, vmid: int, kind: str) -> list[str]:
+    """Other VMs' device functions that would take this VM's console device too.
+
+    A v-aux function without ``dev=`` takes every device of its kind whose
+    name contains its ``match=`` text (all of them without one): grabbed by
+    such a function of another VM, the console's input would reach that VM.
+    """
+    name = console_input_name(vmid, kind)
+    conflicts: list[str] = []
+    for owner, unit, plugin in _qdev_device_functions(unit_directory):
+        if owner == vmid or plugin.get("backend") != kind or plugin.get("dev", "auto") not in {"", "auto"}:
+            continue
+        text = plugin.get("match", "")
+        # A keyboard function takes every keyboard it matches; a trackpad
+        # function only the first touchpad it finds, which is the node's own
+        # unless its match= names this one.
+        if (kind == "keyboard" and text in name) or (text and text in name):
+            conflicts.append(unit)
+    return conflicts
+
+
+def _connect_panel_display(path: Path) -> socket.socket:
+    """Connect to a qdev-host display's peer-to-peer Display1 socket (root's, in root's directory)."""
+    try:
+        parent = path.parent.lstat()
+        metadata = path.lstat()
+    except OSError as error:
+        raise DirectTerminalError("direct-terminal VM display device is not running") from error
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o022 or not stat.S_ISSOCK(metadata.st_mode) or
+            (os.geteuid() == 0 and (metadata.st_uid != 0 or parent.st_uid != 0))):
+        raise DirectTerminalError("direct-terminal VM display socket is unsafe")
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    try:
+        connection.settimeout(2.0)
+        connection.connect(str(path))
+        connection.setblocking(True)
+    except OSError as error:
+        connection.close()
+        raise DirectTerminalError("direct-terminal VM display device does not answer") from error
+    return connection
 
 
 def _managed_display_profile(config: str, vmid: int, vm_runtime_directory: Path,
@@ -525,6 +685,9 @@ def _managed_display_profile(config: str, vmid: int, vm_runtime_directory: Path,
     if (count == external_audio and not gpu_arguments and not external and vga in {"none", "type=none"} and
             _external_display_unit(args, vmid, vm_runtime_directory, qdev_unit_directory) is not None):
         return "external"
+    if (count == 0 and not gpu_arguments and not external and vga in {"none", "type=none"} and
+            _panel_display_unit(args, vmid, qdev_unit_directory) is not None):
+        return "panel"
     return None
 
 
@@ -1284,6 +1447,7 @@ class DirectSessionManager:
         self._file_tokens: dict[str, FileSession] = {}
         self._file_tokens_lock = threading.Lock()
         self._dbus = DbusManager(vm_runtime_directory)
+        self._console_inputs = ConsoleInputRegistry()
         self._reconcile_stop = threading.Event()
         self._start_configured_display_buses()
         self._loop = asyncio.new_event_loop()
@@ -1428,13 +1592,17 @@ class DirectSessionManager:
 
     def _configured_vms(self) -> tuple[int, ...]:
         """Return VMIDs whose PVE config has our exact Display1 argument."""
+        return tuple(self._configured_vm_profiles())
+
+    def _configured_vm_profiles(self) -> dict[int, str]:
+        """The managed Display1 profile of each configured VM."""
         try:
             entries = tuple(self._pve_config_directory.iterdir())
         except FileNotFoundError:
             return ()
         except OSError as error:
             raise DirectTerminalError("direct-terminal VM configuration is unavailable") from error
-        result: list[int] = []
+        result: dict[int, str] = {}
         for entry in sorted(entries, key=lambda item: item.name):
             match = _PVE_VM_CONFIG_PATTERN.fullmatch(entry.name)
             if match is None:
@@ -1443,10 +1611,11 @@ class DirectSessionManager:
             if not _valid_vmid(vmid):
                 continue
             config = _read_pve_vm_config(entry)
-            if config is not None and _managed_display_enabled(config, vmid, self._vm_runtime_directory,
-                                                               self._qdev_unit_directory):
-                result.append(vmid)
-        return tuple(result)
+            profile = (_managed_display_profile(config, vmid, self._vm_runtime_directory, self._qdev_unit_directory)
+                       if config is not None else None)
+            if profile is not None:
+                result[vmid] = profile
+        return result
 
     def _container_policy(self, vmid: int) -> dict[str, str] | None:
         """Policy for an LXC container enabled for the QSM console, else None."""
@@ -1615,6 +1784,24 @@ class DirectSessionManager:
             finally:
                 slot.releasing = False
 
+    def _console_input_descriptors(self, vmid: int) -> dict[str, int]:
+        """Descriptors of this VM's console input devices for one worker (the caller closes them).
+
+        A device another VM's function would also take is withheld: its
+        input could reach that VM.
+        """
+        declared = _console_input_declarations(self._qdev_unit_directory, vmid)
+        self._console_inputs.reconcile_vm(vmid, declared)
+        descriptors = self._console_inputs.duplicates(vmid)
+        for kind in tuple(descriptors):
+            conflicts = _console_input_conflicts(self._qdev_unit_directory, vmid, kind)
+            if kind not in declared or conflicts:
+                os.close(descriptors.pop(kind))
+                if conflicts:
+                    print(f"qsm-direct-terminal: VM {vmid} console {kind} not used: "
+                          f"{', '.join(conflicts)} would take it too", file=sys.stderr, flush=True)
+        return descriptors
+
     def _display_is_configured(self, vmid: int) -> bool:
         if not _valid_vmid(vmid):
             return False
@@ -1644,8 +1831,17 @@ class DirectSessionManager:
                     _managed_guest_channel_enabled(config, vmid, self._vm_runtime_directory)):
                 _safe_runtime_directory(self._vm_runtime_directory)
                 _safe_runtime_directory(self._vm_runtime_directory / str(vmid))
-        configured = self._configured_vms()
-        for vmid in configured:
+        profiles = self._configured_vm_profiles()
+        configured = tuple(profiles)
+        # The console's own input devices exist from service start on, before
+        # the guests boot, for every VM whose device functions take them.
+        candidates = [vmid for vmid, profile in profiles.items() if profile in {"panel", "external"}]
+        functions = _qdev_device_functions(self._qdev_unit_directory) if candidates else []
+        self._console_inputs.reconcile({
+            vmid: _console_input_declarations(self._qdev_unit_directory, vmid, functions) for vmid in candidates})
+        for vmid, profile in profiles.items():
+            if profile == "panel":
+                continue  # its display device serves each console peer to peer: no bus
             try:
                 policy = _load_optional_instance(
                     self._instance_directory, vmid, self._vm_runtime_directory)
@@ -1781,7 +1977,8 @@ class DirectSessionManager:
                                             self._qemu_pid_directory if shared else None)
             if shared:
                 _require_shared_bus(self._qemu_pid_directory, vmid)
-            elif display_fd is None:
+            elif display_fd is None and (config is None or _managed_display_profile(
+                    config, vmid, self._vm_runtime_directory, self._qdev_unit_directory) != "panel"):
                 self._dbus.ensure(vmid, policy["QSM_DIRECT_QEMU_DBUS_ADDRESS"])
             current_generation = _qemu_process_generation(self._qemu_pid_directory, vmid)
         else:
@@ -1992,6 +2189,8 @@ class DirectSessionManager:
         clipboard_ours: socket.socket | None = None
         clipboard_theirs: socket.socket | None = None
         pcm_ours, pcm_theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        panel_display: socket.socket | None = None
+        console_fds: dict[str, int] = {}
         try:
             media.start()
             input_egress.start()
@@ -2019,6 +2218,24 @@ class DirectSessionManager:
                            if config is not None else None)
             if profile is None:
                 raise DirectTerminalError("direct-terminal VM Display1 configuration changed")
+            # A display that drives a physical screen keeps that screen's
+            # mode: the console scales its picture and never asks for a size.
+            physical_display = False
+            vm_args = next((line.removeprefix("args:").strip() for line in _current_section(config or "")
+                            if line.startswith("args:")), "")
+            if profile == "panel" and display_fd is None:
+                panel = _panel_display_unit(vm_args, vmid, self._qdev_unit_directory)
+                if panel is None:
+                    raise DirectTerminalError("direct-terminal VM Display1 configuration changed")
+                physical_display = _qdev_unit_physical_output(self._qdev_unit_directory, panel[0])
+                panel_display = _connect_panel_display(panel[1])
+            elif profile == "external" and display_fd is None and shared_profile is None:
+                unit = _external_display_unit(vm_args, vmid, self._vm_runtime_directory, self._qdev_unit_directory)
+                physical_display = unit is not None and _qdev_unit_physical_output(self._qdev_unit_directory, unit)
+            # The console's own keyboard and clickpad, when the VM's device
+            # functions take them (it has physical input devices of its own).
+            if profile in {"panel", "external"} and display_fd is None and shared_profile is None:
+                console_fds = self._console_input_descriptors(vmid)
             configured_encoder = policy.get("QSM_DIRECT_ENCODER") or "auto"
             encoder_mode = policy.get("QSM_DIRECT_ENCODER_MODE") or "auto"
             resolved = selection or self._select_encoder(codec, policy)
@@ -2033,6 +2250,7 @@ class DirectSessionManager:
                 clipboard_ours, clipboard_theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
             display_arguments = (["--dbus-fd", str(display_fd), "--clipboard-fd", str(clipboard_theirs.fileno())]
                                  if display_fd is not None and clipboard_theirs is not None
+                                 else ["--dbus-fd", str(panel_display.fileno())] if panel_display is not None
                                  else ["--dbus-address", policy["QSM_DIRECT_QEMU_DBUS_ADDRESS"]])
             if shared_profile is not None and clipboard_theirs is not None:
                 display_arguments += ["--clipboard-fd", str(clipboard_theirs.fileno())]
@@ -2049,10 +2267,15 @@ class DirectSessionManager:
                 "--video-bitrate-kbps", str(_video_bitrate_kbps(policy)),
                 "--initial-size", f"{width}x{height}",
             ]
-            if profile in {"cpu", "external"}:
-                # The external profile is the same non-GL capture; whether its
-                # device offers the guest a requested size is up to its plugin.
+            if profile in {"cpu", "external", "panel"}:
+                # The external and panel profiles are the same non-GL capture;
+                # whether the device offers the guest a requested size is up
+                # to its plugin.
                 arguments.append("--allow-unsupported-ui-info")
+            if physical_display:
+                arguments.append("--fixed-display")
+            for kind, fd in console_fds.items():
+                arguments.extend([f"--console-{kind}-fd", str(fd)])
             capture_node = _capture_render_node(config or "", profile,
                 managed=shared_profile is None and display_fd is None)
             if capture_node is not None:
@@ -2070,16 +2293,24 @@ class DirectSessionManager:
                     raise DirectTerminalError("direct-terminal VA-API encoder lacks a render node")
                 arguments.extend(["--vaapi-device", vaapi_device])
             # A worker on the VM's own bus can be started again with a new PCM socket.
-            restart_arguments = (list(arguments) if display_fd is None and clipboard_theirs is None
-                                 else None)
+            restart_arguments = (list(arguments) if display_fd is None and clipboard_theirs is None and
+                                 panel_display is None and not console_fds else None)
             worker = subprocess.Popen(
                 arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=None,
                 env=self._child_environment(), close_fds=True, start_new_session=True,
                 pass_fds=tuple(fd for fd in (
                     display_fd, clipboard_theirs.fileno() if clipboard_theirs is not None else None,
-                    pcm_theirs.fileno()) if fd is not None),
+                    panel_display.fileno() if panel_display is not None else None,
+                    *console_fds.values(), pcm_theirs.fileno()) if fd is not None),
             )
             pcm_theirs.close()
+            # The worker holds its own copies of these now.
+            if panel_display is not None:
+                panel_display.close()
+                panel_display = None
+            for fd in console_fds.values():
+                os.close(fd)
+            console_fds = {}
             if clipboard_theirs is not None:
                 clipboard_theirs.close()
             await asyncio.sleep(0.12)
@@ -2131,6 +2362,10 @@ class DirectSessionManager:
                 clipboard_theirs.close()
             pcm_ours.close()
             pcm_theirs.close()
+            if panel_display is not None:
+                panel_display.close()
+            for fd in console_fds.values():
+                os.close(fd)
             media.close()
             input_egress.close()
             self._remove_directory(directory)
@@ -2655,6 +2890,7 @@ class DirectSessionManager:
         if not self._loop.is_running():
             self._loop.close()
         self._dbus.close()
+        self._console_inputs.close()
 
 
 def _read_line(connection: socket.socket) -> bytes:

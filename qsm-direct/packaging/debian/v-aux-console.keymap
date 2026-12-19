@@ -1,0 +1,12 @@
+# v-aux key table for the QSM console's own keyboard (qsm-console-<VMID>-keyboard).
+#
+# Deliberately without lines: every key goes to the guest as the browser
+# sent it, Meta as Command and Alt as Option, as QEMU's USB keyboard sends
+# them. v-aux's shipped table moves a PC keyboard's modifiers to the Mac's
+# places, which is right for the laptop's own keyboard but not for a browser
+# that already reports a Mac's (or the user's own) layout.
+#
+# Use with the v-aux keyboard function that takes the console's keyboard:
+#   backend=keyboard,match=qsm-console-<VMID>-keyboard,grab=1,active=always,
+#   light=none,keymap=/usr/share/qsm-pve-direct/v-aux-console.keymap
+# See /usr/share/doc/qsm-pve-direct/PANEL_CONSOLE.md.

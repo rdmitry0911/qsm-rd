@@ -23,6 +23,7 @@
 #include "core/cropped_video_rate.hpp"
 #include "core/video_envelope.hpp"
 #include "core/capture_frame_queue.hpp"
+#include "core/console_input_device.hpp"
 #include "core/lossless_ui.hpp"
 #include "core/ui_info_result.hpp"
 #include "interfaces/media_adapter.hpp"
@@ -225,6 +226,14 @@ struct Options {
     // implement Console.SetUIInfo for it. CPU Display1 must keep streaming
     // that fixed scanout rather than treating a resize hint as a media error.
     bool allow_unsupported_ui_info {false};
+    // The display drives a physical screen (a qdev-host display with --kms):
+    // its mode is the screen's, so the console never asks for a size and the
+    // browser scales the picture.
+    bool fixed_display {false};
+    // The console's own keyboard and clickpad (uinput, created by the
+    // terminal): input goes to them instead of the display's Keyboard/Mouse.
+    int console_keyboard_fd = -1;
+    int console_trackpad_fd = -1;
 };
 
 [[noreturn]] void usage(int status) {
@@ -245,6 +254,9 @@ struct Options {
         << "  --initial-size WIDTHxHEIGHT request initial guest scanout\n"
         << "  --allow-unsupported-ui-info retain a fixed scanout when its adapter"
            " does not implement SetUIInfo\n"
+        << "  --fixed-display             the display drives a physical screen: never ask it for a size\n"
+        << "  --console-keyboard-fd N     inherited uinput keyboard of the console (QEMU key numbers to it)\n"
+        << "  --console-trackpad-fd N     inherited uinput clickpad of the console (pointer, clicks, wheel)\n"
         << "  --wlroots-display NAME      compositor socket name (default: lowest wayland-N)\n"
         << "  --drop-privileges USER      switch to USER after all sockets are connected\n"
         << "  --pcm-fd N                  inherited PCM socket: desktop sound in, microphone out\n";
@@ -328,6 +340,16 @@ Options parse_options(int argc, char **argv) {
                 throw WorkerError("--dbus-fd requires an inherited descriptor number >= 3");
             }
             options.dbus_fd = std::stoi(value);
+        } else if (argument == "--console-keyboard-fd" || argument == "--console-trackpad-fd") {
+            const std::string value(next(index, argument));
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
+                value.size() > 6 || std::stoi(value) < 3) {
+                throw WorkerError(std::string(argument) + " requires an inherited descriptor number >= 3");
+            }
+            (argument == "--console-keyboard-fd" ? options.console_keyboard_fd
+                                                 : options.console_trackpad_fd) = std::stoi(value);
+        } else if (argument == "--fixed-display") {
+            options.fixed_display = true;
         } else if (argument == "--wlroots-root") {
             options.wlroots_root = next(index, argument);
             if (options.wlroots_root.empty() || options.wlroots_root.front() != '/') {
@@ -1170,7 +1192,14 @@ public:
         if (ui_enabled_.load()) { ui_cv_.notify_one(); }
     }
 
+    // Set before the display starts: the console clickpad follows the
+    // guest's pointer position (Display1 MouseSet).
+    void observe_cursor(std::function<void(const qmdp::CursorState &)> observer) {
+        cursor_observer_ = std::move(observer);
+    }
+
     void submit_cursor(const qmdp::CursorState &cursor) override {
+        if (cursor_observer_) { cursor_observer_(cursor); }
         if (!running_.load()) {
             return;
         }
@@ -2156,6 +2185,7 @@ private:
     mutable std::mutex stats_mutex_;
     VideoStats video_stats_;
     std::mutex cursor_mutex_;
+    std::function<void(const qmdp::CursorState &)> cursor_observer_;
     std::optional<qmdp::CursorState> last_cursor_state_;
     std::shared_ptr<const qmdp::CursorShape> last_cursor_shape_;
     std::uint64_t cursor_shape_id_ {};
@@ -2168,8 +2198,10 @@ class InputReceiver {
 public:
     InputReceiver(std::string path, qmdp::DesktopSession &session,
                   DirectMediaAdapter &media, std::uint32_t fps,
-                  bool allow_unsupported_ui_info)
+                  bool allow_unsupported_ui_info, bool fixed_display = false,
+                  qmdp::ConsoleInputDevices *console = nullptr)
         : path_(std::move(path)), session_(session), media_(media), fps_(fps),
+          fixed_display_(fixed_display), console_(console),
           ui_info_(allow_unsupported_ui_info) {}
 
     ~InputReceiver() { stop(); }
@@ -2182,7 +2214,7 @@ public:
         // round trip in front of every SetAbsPosition call.  Determine it
         // once when the authenticated input receiver attaches, so movement
         // is one D-Bus method call rather than a Get + method call sequence.
-        absolute_pointer_ = session_.is_absolute_pointer();
+        absolute_pointer_ = console_pointer() || session_.is_absolute_pointer();
         stopping_ = false;
         thread_ = std::thread(&InputReceiver::run, this);
     }
@@ -2206,6 +2238,21 @@ public:
     }
 
 private:
+    [[nodiscard]] bool console_keys() const noexcept { return console_ != nullptr && console_->has_keyboard(); }
+    [[nodiscard]] bool console_pointer() const noexcept { return console_ != nullptr && console_->has_trackpad(); }
+
+    // The console's own devices take what they can carry; the rest stays
+    // with the display's Keyboard and Mouse.
+    void key(std::uint16_t qnum, bool down) {
+        if (console_keys()) { console_->key(qnum, down); }
+        else { session_.key(qnum, down); }
+    }
+
+    void button(std::uint8_t qemu_button_number, bool down) {
+        if (console_pointer()) { console_->button(qemu_button_number, down); }
+        else { session_.button(qemu_button_number, down); }
+    }
+
     static std::uint8_t qemu_button(std::uint8_t index) noexcept {
         // QEMU reserves 3/4 for wheel up/down; side/extra are 5/6.
         return index < 3U ? index : static_cast<std::uint8_t>(index + 2U);
@@ -2221,7 +2268,8 @@ private:
     }
 
     void set_pointer(std::uint16_t x, std::uint16_t y) {
-        if (absolute_pointer_) { session_.absolute_pointer(x, y); }
+        if (console_pointer()) { console_->point(x, y); }
+        else if (absolute_pointer_) { session_.absolute_pointer(x, y); }
         else if (last_x_ && last_y_) {
             session_.relative_pointer(static_cast<std::int32_t>(x) - *last_x_,
                                       static_cast<std::int32_t>(y) - *last_y_);
@@ -2231,6 +2279,15 @@ private:
 
     void set_size(std::uint32_t width, std::uint32_t height, std::uint32_t fps) {
         if (width < 64U || height < 64U || width > 16'384U || height > 16'384U || fps < 10U || fps > 240U) {
+            return;
+        }
+        if (fixed_display_) {
+            // A physical screen keeps its mode; the browser scales.  Answered
+            // here as the display would answer an Unsupported, never asked.
+            media_.ui_info_result(qmdp::encode_ui_info_result(
+                qmdp::UiInfoError(qmdp::UiInfoRefusal::unsupported, "org.qsm.Direct.Error.PhysicalDisplay",
+                                  "the display drives a physical screen"),
+                width, height));
             return;
         }
         const bool was_supported = ui_info_.supported();
@@ -2264,11 +2321,11 @@ private:
         // turn a normal console close into a process failure.
         for (std::uint8_t button = 0U; button < pressed_buttons_.size(); ++button) {
             if (!pressed_buttons_[button]) { continue; }
-            try { session_.button(qemu_button(button), false); } catch (...) {}
+            try { this->button(qemu_button(button), false); } catch (...) {}
             pressed_buttons_[button] = false;
         }
         for (const auto key : pressed_keys_) {
-            try { session_.key(key, false); } catch (...) {}
+            try { this->key(key, false); } catch (...) {}
         }
         pressed_keys_.clear();
     }
@@ -2301,7 +2358,7 @@ private:
             const auto down = payload[1] == 1U;
             if (down) { ui_focus_pointer_ = ui_pointer_; }
             media_.input_activity();
-            session_.button(qemu_button(button), down);
+            this->button(qemu_button(button), down);
             pressed_buttons_[button] = down;
         } else if (op == input_mouse_action && payload.size() >= 10U && payload.size() <= 26U && payload.size() % 2U == 0U) {
             if (payload[0] < 1U || payload[0] > 5U || payload[1] > 2U) { return; }
@@ -2322,30 +2379,30 @@ private:
             for (const auto modifier : modifiers) {
                 if (pressed_keys_.contains(modifier)) { continue; }
                 pressed_keys_.insert(modifier); added.push_back(modifier);
-                session_.key(modifier, true);
+                this->key(modifier, true);
             }
             ui_pointer_ = std::array{x, y, width, height};
             if (action != 0U) { ui_focus_pointer_ = ui_pointer_; }
             media_.input_activity();
             set_pointer(x, y);
             if (action == 0U) {
-                if (pressed_buttons_[button]) { session_.button(qemu_button(button), false); }
+                if (pressed_buttons_[button]) { this->button(qemu_button(button), false); }
                 pressed_buttons_[button] = false;
             } else {
                 pressed_buttons_[button] = true;
-                session_.button(qemu_button(button), true);
+                this->button(qemu_button(button), true);
                 if (action == 2U) {
-                    session_.button(qemu_button(button), false); pressed_buttons_[button] = false;
+                    this->button(qemu_button(button), false); pressed_buttons_[button] = false;
                 }
             }
             for (auto it = added.rbegin(); it != added.rend(); ++it) {
-                session_.key(*it, false); pressed_keys_.erase(*it);
+                this->key(*it, false); pressed_keys_.erase(*it);
             }
         } else if (op == input_keyboard && payload.size() == 4U && (payload[2] == 0U || payload[2] == 1U)) {
             const auto key = read_u16(payload, 0U);
             const auto down = payload[2] == 1U;
             if (down) { prioritize_keyboard(); }
-            session_.key(key, down);
+            this->key(key, down);
             if (down) { pressed_keys_.insert(key); }
             else { pressed_keys_.erase(key); }
         } else if (op == input_key_tap && payload.size() >= 2U && payload.size() <= 18U && payload.size() % 2U == 0U) {
@@ -2366,15 +2423,15 @@ private:
                 if (pressed_keys_.contains(modifier)) { continue; }
                 pressed_keys_.insert(modifier);
                 added_modifiers.push_back(modifier);
-                session_.key(modifier, true);
+                this->key(modifier, true);
             }
             prioritize_keyboard();
             pressed_keys_.insert(key);
-            session_.key(key, true);
-            session_.key(key, false);
+            this->key(key, true);
+            this->key(key, false);
             pressed_keys_.erase(key);
             for (auto it = added_modifiers.rbegin(); it != added_modifiers.rend(); ++it) {
-                session_.key(*it, false);
+                this->key(*it, false);
                 pressed_keys_.erase(*it);
             }
         } else if (op == input_scroll && payload.size() == 4U) {
@@ -2388,11 +2445,16 @@ private:
             // browser scroll-down request wheel-up in the guest.  One
             // bounded click per browser event prevents a large DOM delta
             // from becoming an unbounded QEMU call loop.
+            const auto horizontal = read_i16(payload, 2U);
+            if (console_pointer()) {
+                // On the clickpad a wheel step is a two-finger drag.
+                console_->scroll((vertical > 0) - (vertical < 0), (horizontal > 0) - (horizontal < 0));
+                return;
+            }
             if (vertical != 0) {
                 const auto button = static_cast<std::uint8_t>(vertical > 0 ? 4U : 3U);
                 session_.button(button, true); session_.button(button, false);
             }
-            const auto horizontal = read_i16(payload, 2U);
             if (horizontal != 0) {
                 const auto button = static_cast<std::uint8_t>(horizontal > 0 ? 8U : 7U);
                 session_.button(button, true); session_.button(button, false);
@@ -2441,6 +2503,8 @@ private:
     qmdp::DesktopSession &session_;
     DirectMediaAdapter &media_;
     std::uint32_t fps_ {};
+    bool fixed_display_ {false};
+    qmdp::ConsoleInputDevices *console_ {nullptr};
     int descriptor_ {-1};
     std::atomic<bool> stopping_ {false};
     std::thread thread_;
@@ -2805,10 +2869,28 @@ int run(const Options &options) {
 
 int run_with_display(const Options &options, DirectMediaAdapter &media, qmdp::IQemuDisplay &display,
                      const SessionDiagnostic &diagnostic, const MicrophoneSink &microphone) {
+    // The console's own keyboard and clickpad, when the terminal gave them.
+    std::optional<qmdp::ConsoleInputDevices> console;
+    if (options.console_keyboard_fd >= 0 || options.console_trackpad_fd >= 0) {
+        console.emplace(qmdp::UniqueFd(options.console_keyboard_fd), qmdp::UniqueFd(options.console_trackpad_fd));
+        if (console->has_trackpad()) {
+            media.observe_cursor([&console](const qmdp::CursorState &cursor) { console->cursor(cursor.x, cursor.y); });
+        }
+        console->start();
+        std::cout << "QSM_DIRECT_CONSOLE_INPUT devices keyboard=" << (console->has_keyboard() ? "yes" : "no")
+                  << " trackpad=" << (console->has_trackpad() ? "yes" : "no") << '\n' << std::flush;
+    }
+    // Destroyed after the session (whose display delivers MouseSet) and before
+    // the devices the observer writes to.
+    struct CursorObserverReset {
+        DirectMediaAdapter &media;
+        ~CursorObserverReset() { media.observe_cursor({}); }
+    } cursor_observer_reset {media};
     qmdp::DesktopSession session(display, media, {.frame_wait = 20ms});
     session.start();
     InputReceiver input(options.input_socket, session, media, options.fps,
-                        options.allow_unsupported_ui_info);
+                        options.allow_unsupported_ui_info, options.fixed_display,
+                        console ? &*console : nullptr);
     PcmReceiver pcm(options.pcm_fd, session, microphone);
     try {
         input.start();

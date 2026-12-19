@@ -164,6 +164,21 @@ const REFUSED = { result: 'refused', width: 1630, height: 572, error: 'org.qemu.
 }
 
 {
+    // A display on a physical screen (qdev-host --kms): the worker answers
+    // Unsupported itself, and the status says why the size stays.
+    const h = harness();
+    h.resize(true);
+    h.result({ result: 'unsupported', width: 1630, height: 572,
+        error: 'org.qsm.Direct.Error.PhysicalDisplay', message: 'the display drives a physical screen' });
+    h.work(30_000);
+    h.video.box = { width: 1600, height: 700 };
+    h.resize(true);
+    h.work(30_000);
+    assert.equal(h.resizes().length, 1, 'a physical screen is never asked for a size');
+    assert.match(h.status.textContent, /physical screen and keeps its size/);
+}
+
+{
     // Failed: transient, so the console retries, but within a fixed budget.
     const h = harness();
     h.resize(true);

@@ -36,6 +36,7 @@ for required in \
     "$ROOT_DIR/extensions/direct_terminal/qsm_direct_terminal.py" \
     "$ROOT_DIR/extensions/direct_terminal/qsm_shared_migration.py" \
     "$ROOT_DIR/extensions/direct_terminal/qsm_file_session.py" \
+    "$ROOT_DIR/extensions/direct_terminal/qsm_console_input.py" \
     "$PACKAGE_DIR/qsm-pve-direct-migrate" \
     "$ROOT_DIR/extensions/signal/qsm_direct_signal.py" \
     "$ROOT_DIR/extensions/signal/qsm_direct_endpoint.py" \
@@ -107,6 +108,7 @@ install -m 0644 "$ROOT_DIR/extensions/direct_guest/qsm_desktop_priority.py" "$pa
 install -m 0644 "$ROOT_DIR/extensions/direct_terminal/qsm_direct_encoder_probe.py" "$package_root/direct_terminal/qsm_direct_encoder_probe.py"
 install -m 0644 "$ROOT_DIR/extensions/direct_terminal/qsm_shared_migration.py" "$package_root/direct_terminal/qsm_shared_migration.py"
 install -m 0644 "$ROOT_DIR/extensions/direct_terminal/qsm_file_session.py" "$package_root/direct_terminal/qsm_file_session.py"
+install -m 0644 "$ROOT_DIR/extensions/direct_terminal/qsm_console_input.py" "$package_root/direct_terminal/qsm_console_input.py"
 install -m 0755 "$PACKAGE_DIR/qsm-pve-direct-migrate" "$stage_root/usr/sbin/qsm-pve-direct-migrate"
 install -m 0755 "$ROOT_DIR/extensions/direct_terminal/qsm_direct_terminal.py" "$package_root/direct_terminal/qsm_direct_terminal.py"
 install -m 0755 "$PACKAGE_DIR/qsm-pve-direct-terminal" "$stage_root/usr/bin/qsm-pve-direct-terminal"
@@ -158,6 +160,10 @@ install -m 0644 "$PACKAGE_DIR/qsm-pve-direct-overlay.json" \
     "$stage_root/usr/share/pve-ui-overlays/overlays.d/qsm-pve-direct.json"
 install -m 0644 "$ROOT_DIR/integration/proxmox/pve9/direct_ui/pve-manager-index-template.sha256" \
     "$stage_root/usr/share/pve-ui-overlays/manifest.d/qsm-pve-direct.sha256"
+# The console's own keyboard as v-aux takes it (docs/PANEL_CONSOLE.md).
+install -d "$stage_root/usr/share/$package_name"
+install -m 0644 "$PACKAGE_DIR/v-aux-console.keymap" "$stage_root/usr/share/$package_name/v-aux-console.keymap"
+install -m 0644 "$ROOT_DIR/docs/PANEL_CONSOLE.md" "$stage_root/usr/share/doc/$package_name/PANEL_CONSOLE.md"
 
 cat > "$stage_root/DEBIAN/control" <<EOF
 Package: $package_name

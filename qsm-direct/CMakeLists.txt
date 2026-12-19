@@ -46,6 +46,8 @@ add_library(qmdp_core
     src/core/resize_coalescer.cpp
     src/core/session.cpp
     src/core/lossless_ui.cpp
+    src/core/console_input.cpp
+    src/core/console_input_device.cpp
 )
 target_include_directories(qmdp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qmdp_core PUBLIC Threads::Threads ZLIB::ZLIB)
@@ -395,6 +397,10 @@ if(BUILD_TESTING)
     target_link_libraries(qmdp_core_tests PRIVATE qmdp_core qmdp_pipeline Threads::Threads)
     qmdp_target_defaults(qmdp_core_tests)
     add_test(NAME qmdp_core_tests COMMAND qmdp_core_tests)
+    add_executable(qmdp_console_input_tests tests/console_input_tests.cpp)
+    target_link_libraries(qmdp_console_input_tests PRIVATE qmdp_core Threads::Threads)
+    qmdp_target_defaults(qmdp_console_input_tests)
+    add_test(NAME qmdp_console_input_tests COMMAND qmdp_console_input_tests)
 
     if(QMDP_BUILD_DBUS)
         add_library(qmdp_test_support
