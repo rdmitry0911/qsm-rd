@@ -49,6 +49,7 @@ add_library(qmdp_core
     src/core/console_input.cpp
     src/core/console_input_device.cpp
     src/core/parameter_sets.cpp
+    src/core/v4l2_encoder.cpp
 )
 target_include_directories(qmdp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qmdp_core PUBLIC Threads::Threads ZLIB::ZLIB)

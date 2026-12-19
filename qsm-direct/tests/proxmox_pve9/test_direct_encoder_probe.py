@@ -240,12 +240,12 @@ class DirectEncoderProbeTests(unittest.TestCase):
             probe._video_nodes_exist = original_nodes  # type: ignore[assignment]
             probe._usable_render_nodes = original_render  # type: ignore[assignment]
 
-    def test_a_v4l2_encoder_is_probed_with_the_workers_settings_and_a_short_bound(self) -> None:
+    def test_a_v4l2_encoder_is_probed_through_the_worker_with_a_short_bound(self) -> None:
         calls: list[tuple[list[str], object]] = []
 
         def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
             calls.append((command, kwargs.get("timeout")))
-            if command[0].endswith("ffmpeg") and "h264_v4l2m2m" in command:
+            if "h264_v4l2m2m" in command:
                 # A V4L2 encoder that never answers (A16's Iris on 2026-12-19).
                 raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
             return success(command)
@@ -258,15 +258,26 @@ class DirectEncoderProbeTests(unittest.TestCase):
         self.assertEqual(selected, probe.DirectEncoderSelection("libx264"))
         command, timeout = calls[0]
         self.assertEqual(timeout, 3.0, "a hung V4L2 encoder must not hold the first offer for 8 s")
-        self.assertIn("format=nv12", command)
-        self.assertEqual(command[command.index("-num_output_buffers") + 1], "4")
-        self.assertEqual(command[command.index("-g") + 1], "2147483647")
-        self.assertEqual(command[command.index("-bf") + 1], "0")
-        self.assertEqual(command[-2], "h264")
+        # The worker's own V4L2 path, not FFmpeg's wrapper (which cannot drive Iris).
+        self.assertEqual(command, [probe.WORKER, "--encoder-check", "h264_v4l2m2m",
+                                   f"{probe._PROBE_WIDTH}x{probe._PROBE_HEIGHT}"])
         self.assertIn("h264_v4l2m2m: TimeoutExpired", log.getvalue())
         hevc = probe._command(probe.DirectEncoderSelection("hevc_v4l2m2m"), ffmpeg="/usr/bin/ffmpeg")
-        self.assertEqual(hevc[hevc.index("-c:v") + 1], "hevc_v4l2m2m")
-        self.assertEqual(hevc[-2], "hevc")
+        self.assertEqual(hevc[2], "hevc_v4l2m2m")
+
+    def test_a_working_v4l2_encoder_is_selected_after_its_geometry_check(self) -> None:
+        calls: list[list[str]] = []
+
+        def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            calls.append(command)
+            return success(command)
+
+        selected = probe.select_auto_h264_encoder(
+            run=run, which=which,
+            candidates=(probe.DirectEncoderSelection("h264_v4l2m2m"), probe.DirectEncoderSelection("libx264")))
+        self.assertEqual(selected, probe.DirectEncoderSelection("h264_v4l2m2m"))
+        self.assertEqual(calls[0][0], probe.WORKER)
+        self.assertTrue(calls[1][0].endswith("ffprobe"), "the declared picture size is checked")
 
 
 if __name__ == "__main__":

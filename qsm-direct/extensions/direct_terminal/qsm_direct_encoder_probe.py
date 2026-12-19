@@ -45,6 +45,9 @@ _PROBE_TIMEOUT_SECONDS = 8.0
 # its own timeout when both HEVC and H.264 are probed.
 _V4L2_PROBE_TIMEOUT_SECONDS = 3.0
 _VIDEO_NODE = re.compile(r"/dev/video[0-9]{1,4}\Z")
+# The worker drives a V4L2 encoder itself (FFmpeg's h264_v4l2m2m wrapper cannot
+# drive Qualcomm's Iris): its check mode encodes the probe picture with that code.
+WORKER = "/usr/lib/qsm-pve-direct/bin/qsm-direct-media-worker"
 
 
 class DirectEncoderProbeError(RuntimeError):
@@ -129,14 +132,10 @@ def _command(selection: DirectEncoderSelection, *, ffmpeg: str) -> list[str]:
             "-g", "2147483647", "-bf", "0", "-aud", "1", "-f", "h264", "pipe:1",
         ]
     if selection.encoder in {"h264_v4l2m2m", "hevc_v4l2m2m"}:
-        # FFmpeg finds the memory-to-memory encoder among the video nodes
-        # itself; the worker gives it NV12 and opens it with these controls.
-        return _base(ffmpeg) + [
-            "-vf", "format=nv12", "-c:v", selection.encoder,
-            "-num_output_buffers", "4", "-num_capture_buffers", "4",
-            "-b:v", "8M", "-g", "2147483647", "-bf", "0",
-            "-f", "h264" if selection.encoder.startswith("h264_") else "hevc", "pipe:1",
-        ]
+        # The worker's own V4L2 path: it finds the encoder among the video
+        # nodes, writes NV12 in the driver's padded layout and crops it.
+        del ffmpeg
+        return [WORKER, "--encoder-check", selection.encoder, f"{_PROBE_WIDTH}x{_PROBE_HEIGHT}"]
     if selection.encoder == "libx264":
         return _base(ffmpeg) + [
             "-c:v", "libx264", "-threads", "2", "-thread_type", "slice",

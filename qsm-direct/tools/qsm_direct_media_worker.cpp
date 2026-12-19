@@ -25,6 +25,7 @@
 #include "core/capture_frame_queue.hpp"
 #include "core/console_input_device.hpp"
 #include "core/parameter_sets.hpp"
+#include "core/v4l2_encoder.hpp"
 #include "core/lossless_ui.hpp"
 #include "core/ui_info_result.hpp"
 #include "interfaces/media_adapter.hpp"
@@ -784,7 +785,7 @@ public:
           qsv_(std::string_view(encoder).ends_with("_qsv")),
           v4l2_(std::string_view(encoder).ends_with("_v4l2m2m")), cropped_(cropped) {
         if (v4l2_) {
-            // A V4L2 memory-to-memory encoder (Qualcomm Iris) emits its
+            // A V4L2 memory-to-memory encoder (Qualcomm Iris) may emit its
             // parameter sets once; a joining console needs them at each IDR.
             repeater_.emplace(std::string_view(encoder).starts_with("hevc_") ? qmdp::AnnexBCodec::hevc
                                                                               : qmdp::AnnexBCodec::h264);
@@ -794,10 +795,15 @@ public:
             fps > static_cast<std::uint32_t>(INT_MAX) || !supports(encoder)) {
             throw WorkerError("invalid in-process video encoder configuration");
         }
-        codec_ = avcodec_find_encoder_by_name(encoder.c_str());
-        if (codec_ == nullptr) {
-            throw WorkerError("libavcodec has no " + encoder + " encoder");
+        // A V4L2 encoder is driven directly (core/v4l2_encoder.hpp): FFmpeg's
+        // own wrapper cannot drive Qualcomm's Iris.
+        if (!v4l2_) {
+            codec_ = avcodec_find_encoder_by_name(encoder.c_str());
+            if (codec_ == nullptr) {
+                throw WorkerError("libavcodec has no " + encoder + " encoder");
+            }
         }
+        bitrate_kbps_ = bitrate_kbps;
         try {
             if (vaapi_ || qsv_) {
                 device_ = shared_device != nullptr ? av_buffer_ref(shared_device) : create_device(encoder, device);
@@ -825,23 +831,27 @@ public:
                     throw WorkerError("cannot allocate VA-API upload frame");
                 }
             }
-            open_codec(bitrate_kbps);
-            frame_ = av_frame_alloc();
-            packet_ = av_packet_alloc();
-            if (frame_ == nullptr || packet_ == nullptr) {
-                throw WorkerError("cannot allocate in-process video frame/packet");
-            }
             const auto software_format = vaapi_ || qsv_ || v4l2_ ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
-            frame_->format = software_format;
-            frame_->width = static_cast<int>(width);
-            frame_->height = static_cast<int>(height);
-            frame_->color_range = AVCOL_RANGE_MPEG;
-            frame_->colorspace = AVCOL_SPC_SMPTE170M;
-            frame_->color_primaries = AVCOL_PRI_BT709;
-            frame_->color_trc = AVCOL_TRC_IEC61966_2_1;
-            const int allocated = av_frame_get_buffer(frame_, 32);
-            if (allocated < 0) {
-                throw WorkerError("cannot allocate video pixels: " + error_string(allocated));
+            if (v4l2_) {
+                open_v4l2();
+            } else {
+                open_codec(bitrate_kbps);
+                frame_ = av_frame_alloc();
+                packet_ = av_packet_alloc();
+                if (frame_ == nullptr || packet_ == nullptr) {
+                    throw WorkerError("cannot allocate in-process video frame/packet");
+                }
+                frame_->format = software_format;
+                frame_->width = static_cast<int>(width);
+                frame_->height = static_cast<int>(height);
+                frame_->color_range = AVCOL_RANGE_MPEG;
+                frame_->colorspace = AVCOL_SPC_SMPTE170M;
+                frame_->color_primaries = AVCOL_PRI_BT709;
+                frame_->color_trc = AVCOL_TRC_IEC61966_2_1;
+                const int allocated = av_frame_get_buffer(frame_, 32);
+                if (allocated < 0) {
+                    throw WorkerError("cannot allocate video pixels: " + error_string(allocated));
+                }
             }
             scale_ = sws_getContext(static_cast<int>(width), static_cast<int>(height), AV_PIX_FMT_BGRA,
                                    static_cast<int>(width), static_cast<int>(height), software_format,
@@ -877,10 +887,20 @@ public:
             throw WorkerError("invalid live video bitrate");
         }
         const auto bits = static_cast<std::int64_t>(bitrate_kbps) * 1000;
+        if (v4l2_) {
+            // Live when the driver takes it, else the encoder starts again.
+            if (bitrate_kbps == bitrate_kbps_) { return; }
+            bitrate_kbps_ = bitrate_kbps;
+            if (!v4l2_encoder_->set_bitrate(static_cast<std::uint32_t>(bits))) {
+                v4l2_encoder_.reset();
+                open_v4l2();
+            }
+            return;
+        }
         if (context_->bit_rate == bits) {
             return;
         }
-        if (vaapi_ || qsv_ || v4l2_) {
+        if (vaapi_ || qsv_) {
             const int flushed = avcodec_send_frame(context_, nullptr);
             if (flushed < 0 && flushed != AVERROR_EOF) {
                 throw WorkerError("cannot flush " + encoder_ + " rate boundary: " + error_string(flushed));
@@ -903,6 +923,9 @@ public:
                                               std::uint64_t refresh_token, std::uint32_t codec_bitrate) {
         if (bgra.size() != static_cast<std::size_t>(width_) * height_ * 4U) {
             throw WorkerError("in-process video input frame has an invalid size");
+        }
+        if (v4l2_) {
+            return encode_v4l2(bgra, force_idr, CapturedVideo {capture, region, refresh_token, codec_bitrate});
         }
         const int writable = av_frame_make_writable(frame_);
         if (writable < 0) {
@@ -945,6 +968,41 @@ public:
     }
 
 private:
+    void open_v4l2() {
+        try {
+            v4l2_encoder_ = std::make_unique<qmdp::V4l2M2mEncoder>(qmdp::V4l2M2mEncoder::Config {
+                .device = {}, .hevc = std::string_view(encoder_).starts_with("hevc_"),
+                .width = width_, .height = height_, .fps = fps_,
+                .bitrate_bps = bitrate_kbps_ * 1000U, .buffers = 4});
+        } catch (const std::exception &error) {
+            throw WorkerError(error.what());
+        }
+    }
+
+    [[nodiscard]] std::vector<Packet> encode_v4l2(std::span<const std::uint8_t> bgra, bool force_idr,
+                                                  const CapturedVideo &captured) {
+        // The picture goes straight into the driver's buffer, in its layout.
+        const auto input = v4l2_encoder_->acquire(std::chrono::milliseconds(1000));
+        const std::array<const std::uint8_t *, 4U> source {bgra.data(), nullptr, nullptr, nullptr};
+        const std::array<int, 4U> source_stride {static_cast<int>(width_) * 4, 0, 0, 0};
+        const std::array<std::uint8_t *, 4U> target {input.luma, input.chroma, nullptr, nullptr};
+        const std::array<int, 4U> target_stride {input.stride, input.stride, 0, 0};
+        (void) sws_scale(scale_, source.data(), source_stride.data(), 0, static_cast<int>(height_),
+                         target.data(), target_stride.data());
+        std::vector<Packet> result;
+        // The packet of one picture comes before the next goes in: a second
+        // is a lifetime at 60 frames per second, and a hung encoder ends here
+        // (Automatic policy then recovers on libx264).
+        for (auto &bytes : v4l2_encoder_->encode(force_idr, std::chrono::milliseconds(1000))) {
+            auto repeated = repeater_->process(bytes);
+            if (repeated.bytes.empty()) { continue; }
+            result.push_back({.bytes = std::move(repeated.bytes), .keyframe = repeated.keyframe,
+                              .capture = captured.capture, .region = captured.region,
+                              .refresh_token = captured.refresh_token, .codec_bitrate = captured.codec_bitrate});
+        }
+        return result;
+    }
+
     void open_codec(std::uint32_t bitrate_kbps) {
         context_ = avcodec_alloc_context3(codec_);
         if (context_ == nullptr) {
@@ -1031,12 +1089,6 @@ private:
                 (void) av_dict_set_int(&options, "max_frame_size", cropped_
                     ? context_->rc_buffer_size / 8 : context_->bit_rate / fps_ / 8, 0);
             }
-        } else if (v4l2_) {
-            // One picture is in the encoder at a time (each is received before
-            // the next is sent), so a few input buffers are plenty; FFmpeg's 16
-            // would hold 16 full pictures (125 MB at 2880x1800).
-            (void) av_dict_set(&options, "num_output_buffers", "4", 0);
-            (void) av_dict_set(&options, "num_capture_buffers", "4", 0);
         } else if (vaapi_) {
             (void) av_dict_set(&options, "async_depth", "1", 0);
             // AMD pads CBR with filler up to the target even for a static picture,
@@ -1091,6 +1143,7 @@ private:
     }
 
     void release() noexcept {
+        v4l2_encoder_.reset();
         if (packet_ != nullptr) { av_packet_free(&packet_); }
         if (frame_ != nullptr) { av_frame_free(&frame_); }
         if (upload_ != nullptr) { av_frame_free(&upload_); }
@@ -1110,6 +1163,8 @@ private:
     std::string encoder_;
     bool vaapi_, qsv_, v4l2_, cropped_;
     std::optional<qmdp::ParameterSetRepeater> repeater_;
+    std::unique_ptr<qmdp::V4l2M2mEncoder> v4l2_encoder_;
+    std::uint32_t bitrate_kbps_ {};
     const AVCodec *codec_ {};
     AVCodecContext *context_ {};
     AVFrame *frame_ {}, *upload_ {};
@@ -2970,10 +3025,44 @@ int run_with_display(const Options &options, DirectMediaAdapter &media, qmdp::IQ
 
 } // namespace
 
+#if defined(QMDP_HAS_LIBAVCODEC)
+// `--encoder-check ENCODER WIDTHxHEIGHT`: two black pictures through the
+// worker's own in-process encoder, the elementary stream to stdout.  The
+// terminal's probe checks an encoder FFmpeg cannot run on its own this way
+// (a V4L2 one, driven directly), and the stream's declared size with ffprobe.
+int check_encoder(std::string_view encoder, std::string_view size) {
+    const auto x = size.find('x');
+    std::uint32_t width = 0, height = 0;
+    if (x == std::string_view::npos ||
+        std::from_chars(size.data(), size.data() + x, width).ec != std::errc {} ||
+        std::from_chars(size.data() + x + 1, size.data() + size.size(), height).ec != std::errc {} ||
+        width < 64U || height < 64U || width > 8192U || height > 8192U || width % 2U || height % 2U ||
+        !std::string_view(encoder).ends_with("_v4l2m2m")) {
+        throw WorkerError("--encoder-check takes a V4L2 encoder and an even WIDTHxHEIGHT");
+    }
+    LibavVideoEncoder video(width, height, 30U, std::string(encoder), 8000U);
+    const std::vector<std::uint8_t> black(static_cast<std::size_t>(width) * height * 4U, 0U);
+    for (int picture = 0; picture < 2; ++picture) {
+        for (const auto &packet : video.encode(black, picture == 0, 0U, VideoRegion {}, 0U, 8000U)) {
+            if (::write(STDOUT_FILENO, packet.bytes.data(), packet.bytes.size()) !=
+                static_cast<ssize_t>(packet.bytes.size())) {
+                throw WorkerError("cannot write the checked stream");
+            }
+        }
+    }
+    return EXIT_SUCCESS;
+}
+#endif
+
 int main(int argc, char **argv) {
     try {
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
+#if defined(QMDP_HAS_LIBAVCODEC)
+        if (argc == 4 && std::string_view(argv[1]) == "--encoder-check") {
+            return check_encoder(argv[2], argv[3]);
+        }
+#endif
         return run(parse_options(argc, argv));
     } catch (const std::exception &error) {
         std::cerr << "qsm-direct-media-worker: " << error.what() << '\n';
