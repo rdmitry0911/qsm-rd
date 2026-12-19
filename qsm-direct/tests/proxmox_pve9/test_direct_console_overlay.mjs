@@ -117,13 +117,15 @@ assert.match(source, /const action = document\.exitFullscreen\(\);/,
     'Escape in full screen must explicitly request the native popup exit');
 assert.match(source, /Guest display kept its own size\. If the guest is asleep or locked, move the mouse or press a key here\./,
     'a missed guest resize must be visible and name the wake action rather than silently leaving a letterboxed console');
-assert.match(source, /resizeStalled = true;\s*if \(guestAsleepHint \|\| guestFrameIsDark\(\) === null\) \{ return; \}/,
-    'after the fast retry budget the Console must stop re-sending and defer to the sleep hint or to a missing picture');
-assert.match(source, /retryStalledResize = \(\) => \{[\s\S]*?if \(now - lastStalledRetryAt < 3000\) \{ return; \}[\s\S]*?if \(stalledRetryCount >= 6\) \{ return; \}[\s\S]*?resizeRetryAttempts = 8;/,
-    'a stalled resize must be re-issued once per wake attempt, at most six times, with a short verification burst');
+assert.match(source, /if \(guestAsleepHint \|\| guestFrameIsDark\(\) === null\) \{ return; \}\s*status\.textContent = gettext\('Guest display kept its own size\./,
+    'an unapplied size request is explained once, deferring to the sleep hint or to a missing picture');
+// UIINFO-CADENCE-1 (test_resize_reference.mjs): the reference UI never re-sends
+// a size request on a timer or on input; the display keeps it for a waking guest.
+assert.doesNotMatch(source, /retryStalledResize|resizeStalled|stalledRetryCount/,
+    'input and wake-up must not re-issue a Display1 size request');
 for (const hook of ['const queuePointer = (value) => {\n                noteGuestInput();',
     'noteGuestInput();\n            if (down) {']) {
-    assert.ok(source.includes(hook), 'ordinary pointer and key input must note guest input and re-issue a stalled Display1 resize');
+    assert.ok(source.includes(hook), 'ordinary pointer and key input must note guest input for the sleep hint');
 }
 assert.match(source, /const visible = `\$\{remoteVideoWidth\(\)\}x\$\{remoteVideoHeight\(\)\}@\$\{sessionFps\}`;/,
     'the decoded-resize identity must carry the session FPS, or convergence is never recognised off 60 FPS');
@@ -731,6 +733,48 @@ vmWindow.vmconfig.args = '-cpu host';
         assert.deepEqual(machinePanel.onGetValues.call(panelFor({ machine: 'pc' }), {}), { machine: 'pc' },
             'no QSM keyboard: nothing added by the Machine dialog');
     }
+    // The firmware: an OVMF VM (bios=ovmf) gets no '-machine i8042=off'.
+    // OVMF's ResetSystemLib performs EfiResetWarm only through the i8042
+    // (port 0x64, 0xfe) and then CpuDeadLoop(): without the controller every
+    // firmware warm reset hangs the VM (VM 104, 2026-11-18). QEMU still gives
+    // the keys to the USB keyboard and the pointer to the tablet. SeaBIOS
+    // keeps it off. ostype is not the predicate: VM 104 (macOS) is 'l26'.
+    {
+        const ovmfMachineArgs = ' -machine vmport=off';
+        const ovmf = (vmid, keyboard) => `-cpu host${cpuDisplay}${managedGuestArgs(vmid)}${ovmfMachineArgs}${keyboard}`;
+        for (const ostype of ['other', 'l26', 'win11', undefined]) {
+            const config = (args) => ({ machine: 'q35', bios: 'ovmf', ostype, args });
+            const on = save(config('-cpu host'), enable);
+            assert.equal(on.args, ovmf(321, ehciKeyboard(3)), `OVMF ${ostype}: vmport=off and the keyboard, no i8042=off`);
+            assert.equal(save(config(on.args), enable).args, undefined, `OVMF ${ostype}: saving again changes nothing`);
+            assert.equal(save(config(on.args), disable).args, '-cpu host', `OVMF ${ostype}: disabling removes it`);
+        }
+        // A console saved by an earlier QSM loses only its i8042=off on the next save.
+        const earlier = managed(321, ehciKeyboard(3));
+        assert.equal(save({ machine: 'q35', bios: 'ovmf', args: earlier }, enable).args, ovmf(321, ehciKeyboard(3)),
+            'OVMF: the i8042=off an earlier QSM wrote is dropped in place');
+        assert.equal(save({ machine: 'q35', bios: 'ovmf', args: earlier }, disable).args, '-cpu host',
+            'OVMF: disabling an earlier console removes all of its arguments');
+        // VM 118 (OVMF, its own keyboard on ehci.0 port 2): only i8042=off leaves.
+        const vm118 = '-device isa-applesmc,osk=x -smbios type=2 -device usb-kbd,bus=ehci.0,port=2 -cpu host' +
+            cpuDisplay + managedGuestArgs(321) + machineArgs +
+            ' -device \'{"driver":"vfio-user-pci","id":"pvg0","bus":"pcie.0","addr":"0x5"}\'';
+        assert.equal(save({ machine: 'q35', bios: 'ovmf', ostype: 'other', args: vm118 }, enable).args,
+            vm118.replace(' -machine i8042=off', ''), 'VM 118 on OVMF: i8042=off leaves, the own keyboard stays');
+        // SeaBIOS, PVE's default or explicit, keeps the PS/2 controller off.
+        for (const bios of [undefined, 'seabios']) {
+            assert.equal(save({ machine: 'q35', bios, args: '-cpu host' }, enable).args, managed(321, ehciKeyboard(3)),
+                `${bios}: i8042=off is still added`);
+        }
+        // The Audio dialog rewrites the managed set with the VM's firmware too.
+        const audioPanel = definitions.get('PVE.qsmDirect.AudioInputPanelOverlay');
+        const audioWindow = { pveSelNode: { data: { vmid: 321 } },
+            vmconfig: { machine: 'q35', bios: 'ovmf', args: earlier } };
+        const on = audioPanel.onGetValues.call({ up: () => audioWindow, callParent: () => ({}) },
+            { device: 'ich9-intel-hda', driver: 'qsm' });
+        assert.doesNotMatch(on.args, /i8042/, 'the Audio dialog drops i8042=off on OVMF');
+        assert.match(on.args, /-machine vmport=off/, 'and keeps vmport=off');
+    }
     vmWindow.vmconfig = { args: '-cpu host' };
 }
 
@@ -887,6 +931,10 @@ assert.equal(delayedConsole.xtype, 'pveQsmDirectConsole',
         + managedGuestArgs(104) + managedDirectInputArguments + pvg(104);
     const vm118 = '-smbios type=2 -device usb-kbd,bus=ehci.0,port=2 -global vmware-svga.vgamem_mb=1'
         + managedGuestArgs(118) + ' -machine vmport=off -machine i8042=off' + pvg(118);
+    const extAudioBackend = ' -audiodev dbus,id=qsm-direct-audio,in.frequency=48000,in.channels=2,out.frequency=48000,'
+        + 'out.channels=2 -device usb-audio,id=qsm-direct-usb-audio,bus=usb-bus.0,port=4,audiodev=qsm-direct-audio';
+    const audioDisplay = ' -display dbus,p2p=yes,audiodev=qsm-direct-audio';
+    const extAudio = extAudioBackend + audioDisplay;
     for (const [vmid, config, expected, why] of [
         [104, { vga: 'none', args: vm104 }, true, 'VM 104'],
         [118, { vga: 'none', args: vm118 }, true, 'VM 118 without QEMU\'s own -display'],
@@ -903,6 +951,29 @@ assert.equal(delayedConsole.xtype, 'pveQsmDirectConsole',
         [104, { vga: 'none', args: vm104 + ' -display gtk' }, false, 'a QEMU display'],
         [104, { vga: 'none', 'dbus-display': 1, args: vm104 }, false, 'the shared display bus'],
         [104, { vga: 'none' }, false, 'no args'],
+        // QSM sound on the external profile (VM 145/104/118 shapes): exactly one
+        // audio-only p2p display naming QSM's one dbus audiodev; the terminal
+        // accepts the same shape (qsm_direct_terminal EXTERNAL_AUDIO_DISPLAY).
+        [104, { vga: 'none', args: vm104 + extAudio }, true, 'VM 104 with QSM sound'],
+        [118, { vga: 'none', args: vm118 + extAudio }, true, 'VM 118 with QSM sound'],
+        [145, { vga: 'none', args: vm104.replace(pvg(104), pvg(145)).replaceAll('/104/', '/145/') + ' -audiodev '
+            + 'dbus,id=qsm-direct-audio,in.frequency=48000,in.channels=2,out.frequency=48000,out.channels=2'
+            + ' -device qemu-xhci,id=qsm-xhci,bus=pci.2,addr=0xc'
+            + ' -device usb-audio,id=qsm-direct-usb-audio,bus=qsm-xhci.0,port=1,audiodev=qsm-direct-audio'
+            + audioDisplay }, true, 'VM 145 with QSM sound on its own xHCI'],
+        [104, { vga: 'none', args: vm104 + audioDisplay }, false, 'an audio-only display without QSM\'s audiodev'],
+        [104, { vga: 'none', args: vm104 + extAudio + audioDisplay }, false, 'a second audio-only display'],
+        [104, { vga: 'none', args: vm104 + extAudioBackend + extAudio }, false, 'two QSM dbus audiodevs'],
+        [104, { vga: 'none', args: vm104 + extAudioBackend + ' -display dbus,p2p=yes' }, false,
+            'a p2p display without audiodev'],
+        [104, { vga: 'none', args: vm104 + extAudioBackend + ' -display dbus,p2p=yes,audiodev=other' }, false,
+            'another audiodev name'],
+        [104, { vga: 'none', args: vm104 + extAudio + ',gl=on' }, false, 'a p2p display with GL'],
+        [104, { vga: 'none', args: vm104 + extAudioBackend
+            + ' -display dbus,addr=unix:path=/run/other/104/qemu.bus,audiodev=qsm-direct-audio' },
+            false, 'an addressed dbus display'],
+        [104, { vga: 'none', args: vm104 + extAudio + ' -display gtk' }, false, 'another display next to the audio one'],
+        [104, { vga: 'std', args: vm104 + extAudio }, false, 'PVE Standard VGA with QSM sound'],
     ]) {
         Proxmox.Utils.API2Request = request => request.success({ result: { data: config } });
         let available;

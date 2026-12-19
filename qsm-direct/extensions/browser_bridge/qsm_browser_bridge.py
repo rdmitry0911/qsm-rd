@@ -196,6 +196,12 @@ PACKET_UI = 0x00000080
 PACKET_CAPTURE_TIME = 0x00000100
 PACKET_REGION = 0x00000200
 PACKET_REFRESH = 0x00000400
+# The display's error reply to a browser size request (Console.SetUIInfo).
+PACKET_UI_INFO = 0x00000800
+UI_INFO_VERSION = 1
+UI_INFO_RESULTS = {1: "refused", 2: "unsupported", 3: "failed"}
+UI_INFO_NAME = re.compile(r"[A-Za-z0-9_.]{1,255}")
+UI_INFO_REASON = re.compile(r"[\x20-\x7e]{0,240}")
 CURSOR_HEADER = struct.Struct("!BBQQiiHHHH")
 CURSOR_VERSION = 1
 CURSOR_VISIBLE = 0x01
@@ -1709,7 +1715,8 @@ class UnixTapIngress:
                  video_track: _PacketTrack, audio_track: _PacketTrack, *, fps: int,
                  expected_uid: int | None = None,
                  on_cursor: Callable[[GuestCursor], None] | None = None,
-                 on_ui: Callable[[bytes], None] | None = None) -> None:
+                 on_ui: Callable[[bytes], None] | None = None,
+                 on_ui_info: Callable[[dict[str, Any]], None] | None = None) -> None:
         self._runtime_directory = runtime_directory
         self._loop = loop
         self._video_track = video_track
@@ -1718,6 +1725,7 @@ class UnixTapIngress:
         self._audio_assembler = _AudioAssembler()
         self._on_cursor = on_cursor
         self._on_ui = on_ui
+        self._on_ui_info = on_ui_info
         self._cursor_shapes: dict[int, GuestCursor] = {}
         self._expected_uid = os.geteuid() if expected_uid is None else expected_uid
         if not isinstance(self._expected_uid, int) or self._expected_uid < 0:
@@ -1859,6 +1867,28 @@ class UnixTapIngress:
         return GuestCursor(sequence, shape_id, visible, x, y, width, height,
                            hotspot_x, hotspot_y, shape.bgra)
 
+    @staticmethod
+    def decode_ui_info(flags: int, fragment: int, data: bytes) -> dict[str, Any]:
+        """Turn the worker's SetUIInfo refusal record into a browser message.
+
+        The display's error name decides the result; the message text is
+        relayed literally for people and already bounded to printable ASCII.
+        """
+        if flags != PACKET_UI_INFO | PACKET_FIRST | PACKET_END or fragment != 0 or len(data) < 12:
+            raise BridgeError("malformed display size result")
+        version, code, width, height, name_length = struct.unpack_from("!BBIIB", data)
+        reason_at = 11 + name_length
+        if (version != UI_INFO_VERSION or code not in UI_INFO_RESULTS or
+                not 64 <= width <= 16384 or not 64 <= height <= 16384 or
+                len(data) <= reason_at or len(data) != reason_at + 1 + data[reason_at]):
+            raise BridgeError("malformed display size result")
+        name = data[11:reason_at].decode("ascii", "replace")
+        reason = data[reason_at + 1:].decode("ascii", "replace")
+        if UI_INFO_NAME.fullmatch(name) is None or UI_INFO_REASON.fullmatch(reason) is None:
+            raise BridgeError("malformed display size result")
+        return {"op": "qsm_resize_result", "result": UI_INFO_RESULTS[code],
+                "width": width, "height": height, "error": name, "message": reason}
+
     def _serve(self, listener: socket.socket, is_audio: bool) -> None:
         assembler = self._audio_assembler if is_audio else self._video_assembler
         track = self._audio_track if is_audio else self._video_track
@@ -1903,6 +1933,11 @@ class UnixTapIngress:
                             raise BridgeError("invalid exact UI packet framing")
                         if self._on_ui is not None:
                             self._loop.call_soon_threadsafe(self._on_ui, packet[PACKET_HEADER.size:])
+                        continue
+                    if not is_audio and packet_flags & PACKET_UI_INFO:
+                        result = self.decode_ui_info(packet_flags, fragment, packet[PACKET_HEADER.size:])
+                        if self._on_ui_info is not None:
+                            self._loop.call_soon_threadsafe(self._on_ui_info, result)
                         continue
                     if bool(packet_flags & PACKET_AUDIO) != is_audio:
                         raise BridgeError("local media packet arrived on the wrong socket")
@@ -1993,6 +2028,21 @@ class UnixInputEgress:
         self._refresh_sequence = 0
         self._refresh_rate = 0
         self._refresh_at = float('-inf')
+        # Contract CONSOLE-ACTIVE-SIZE-1.  Every Console of this producer
+        # reaches the display through the worker's one Display1 connection,
+        # and Console.SetUIInfo keeps no per-caller state (QEMU
+        # ui/dbus-console.c dbus_console_set_ui_info: last writer wins), so
+        # two Consoles of different sizes each pulled the guest to their own
+        # size.  Only the active Console's size request is forwarded: the
+        # Console with the latest user input, else the most recently attached
+        # one.  Every other Console is passive: its requests are withheld and
+        # it shows the active Console's size scaled.  Each Console is told its
+        # role; a Console that becomes active asks once for its window size.
+        self._size_consoles: dict[object, Callable[[bool], None]] = {}
+        self._size_input: dict[object, int] = {}
+        self._size_input_serial = 0
+        self._size_active: object | None = None
+        self.size_requests_withheld = 0
 
     def start(self) -> None:
         UnixTapIngress._validate_runtime_directory(self._runtime_directory)
@@ -2159,6 +2209,13 @@ class UnixInputEgress:
     def send_peer_packet(self, owner: object, packet: bytes) -> bool:
         """Serialize state edges and retain per-console ownership."""
         opcode = packet[5]
+        if opcode == INPUT_RESIZE:
+            with self._input_state_lock:
+                if self._size_consoles and owner is not self._size_active:
+                    # A passive Console's window never resizes the guest.
+                    self.size_requests_withheld += 1
+                    return False
+                return self._send_packet(packet)
         if opcode == INPUT_MOUSE_ACTION:
             button, action = struct.unpack_from("!BB", packet, INPUT_HEADER.size)
             desired = set(struct.unpack_from("!" + "H" * ((len(packet) - INPUT_HEADER.size - 10) // 2),
@@ -2203,6 +2260,64 @@ class UnixInputEgress:
                 # An expired drag still needs its final coordinate applied.
                 return self._send_packet(packet)
             return True
+
+    def attach_size_console(self, owner: object, notify: Callable[[bool], None]) -> None:
+        """Admit a Console (its control channel opened) to the display size
+        arbitration; ``notify(active)`` tells it its role now and on change."""
+        with self._input_state_lock:
+            self._size_consoles.pop(owner, None)
+            self._size_consoles[owner] = notify
+            calls = self._select_size_console(announce=owner, reason="attach")
+        self._notify_size_roles(calls)
+
+    def detach_size_console(self, owner: object) -> None:
+        """Retire a Console; an active one hands the size to the next."""
+        with self._input_state_lock:
+            self._size_input.pop(owner, None)
+            if self._size_consoles.pop(owner, None) is None:
+                return
+            calls = self._select_size_console(reason="detach")
+        self._notify_size_roles(calls)
+
+    def note_console_input(self, owner: object) -> None:
+        """A Console delivered user input: it is the active Console."""
+        with self._input_state_lock:
+            if owner not in self._size_consoles:
+                return
+            self._size_input_serial += 1
+            self._size_input[owner] = self._size_input_serial
+            if owner is self._size_active:
+                return
+            calls = self._select_size_console(reason="input")
+        self._notify_size_roles(calls)
+
+    def _select_size_console(self, *, announce: object | None = None,
+                             reason: str) -> list[tuple[Callable[[bool], None], bool]]:
+        previous = self._size_active
+        with_input = [owner for owner in self._size_consoles if owner in self._size_input]
+        if with_input:
+            active = max(with_input, key=self._size_input.__getitem__)
+        else:
+            # Insertion order is attach order.
+            active = next(reversed(self._size_consoles), None)
+        self._size_active = active
+        if active is not previous:
+            print(f"qsm-direct-terminal: display size console changed on {reason} "
+                  f"consoles={len(self._size_consoles)} withheld={self.size_requests_withheld}",
+                  file=sys.stderr, flush=True)
+        return [(notify, owner is active) for owner, notify in self._size_consoles.items()
+                if owner is announce or (active is not previous and owner in (active, previous))]
+
+    @staticmethod
+    def _notify_size_roles(calls: list[tuple[Callable[[bool], None], bool]]) -> None:
+        # Outside the lock: a role is a control-channel message.  Tell the
+        # passive Consoles first, so that the guest's next size is asked
+        # only after every other Console has stopped asking.
+        for notify, active in sorted(calls, key=lambda call: call[1]):
+            try:
+                notify(active)
+            except Exception:
+                pass
 
     def _release_extra_modifiers(self, owner: object, desired: set[int]) -> None:
         for modifier in (self._key_owners.keys() & MODIFIER_KEYS) - desired:
@@ -2518,6 +2633,7 @@ class BrowserInputState:
     def handle_pointer(self, raw: object) -> None:
         self.expire()
         self.egress.send_browser_pointer_message(raw, self.pointer_order)
+        self.egress.note_console_input(self)
 
     def handle(self, raw: object) -> dict[str, Any] | None:
         if not isinstance(raw, str) or not raw.isascii() or not 1 <= len(raw) <= MAX_CONTROL_MESSAGE_BYTES:
@@ -2555,6 +2671,12 @@ class BrowserInputState:
         if packet[5] == INPUT_MOUSE_POSITION:
             self.handle_pointer(raw)
             return None
+        # User input makes this Console the one whose window sizes the guest
+        # (CONSOLE-ACTIVE-SIZE-1).  A release ends earlier input; it is no
+        # new input of its own.
+        if (packet[5] in (INPUT_KEY_TAP, INPUT_MOUSE_ACTION, INPUT_SCROLL) or
+                (packet[5] in (INPUT_KEYBOARD, INPUT_MOUSE_BUTTON) and value.get("down") is True)):
+            self.egress.note_console_input(self)
         ack = None
         if packet[5] == INPUT_MOUSE_ACTION:
             ack = {"op": "qsm_mouse_ack", "sequence": value["sequence"]}
@@ -2653,11 +2775,15 @@ class SharedMediaIngress:
         self._video = _TrackFanout()
         self._audio = _TrackFanout()
         self._cursors = _CursorFanout()
+        # A size result answers whichever console asked for that size; each
+        # console compares it with its own request.  Nothing is retained: the
+        # worker answers every later request again.
+        self._ui_info_listeners: set[Callable[[dict[str, Any]], None]] = set()
         self.ui = exact_ui.Source()
         self._ingress = UnixTapIngress(
             runtime_directory, loop, self._video, self._audio, fps=fps,
             expected_uid=expected_producer_uid, on_cursor=self._cursors.put_nowait,
-            on_ui=self.ui.feed)
+            on_ui=self.ui.feed, on_ui_info=self._publish_ui_info)
         self._started = False
         self._closed = False
 
@@ -2700,12 +2826,25 @@ class SharedMediaIngress:
         if on_cursor is not None:
             self._cursors.unsubscribe(on_cursor)
 
+    def subscribe_ui_info(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        if self._closed:
+            raise BridgeError("shared browser media source is closed")
+        self._ui_info_listeners.add(listener)
+
+    def unsubscribe_ui_info(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        self._ui_info_listeners.discard(listener)
+
+    def _publish_ui_info(self, result: dict[str, Any]) -> None:
+        for listener in tuple(self._ui_info_listeners):
+            listener(result)
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         self._ingress.close()
         self._cursors.close()
+        self._ui_info_listeners.clear()
 
 
 class BrowserWebRtcBridge:
@@ -2759,6 +2898,7 @@ class BrowserWebRtcBridge:
         self._cursor_channel: object | None = None
         self._control_channel: object | None = None
         self._cursor_listener = self._receive_cursor
+        self._ui_info_listener = self._receive_ui_info
         self._ui_source = shared_media.ui if shared_media is not None else exact_ui.Source()
         if shared_media is None:
             self.video_track = _PacketTrack("video", maximum_queue=VIDEO_QUEUE_DEPTH)
@@ -2766,9 +2906,11 @@ class BrowserWebRtcBridge:
             self.ingress = UnixTapIngress(runtime_directory, self._loop, self.video_track,
                                            self.audio_track, fps=fps,
                                            expected_uid=expected_producer_uid,
-                                           on_cursor=self._cursor_listener, on_ui=self._ui_source.feed)
+                                           on_cursor=self._cursor_listener, on_ui=self._ui_source.feed,
+                                           on_ui_info=self._ui_info_listener)
         else:
             self.video_track, self.audio_track = shared_media.subscribe(self._cursor_listener)
+            shared_media.subscribe_ui_info(self._ui_info_listener)
             self.ingress = None
         self._owns_input = shared_input is None
         self._pointer_order = PointerSequenceFilter()
@@ -2943,6 +3085,15 @@ class BrowserWebRtcBridge:
         except Exception:
             # SCTP closure is ordinary browser lifecycle, not a media failure.
             return False
+
+    def _receive_ui_info(self, result: dict[str, Any]) -> None:
+        """Relay the display's answer to a size request to this console."""
+        if not self._closed:
+            self._send_control(dict(result))
+
+    def _display_size_role(self, active: bool) -> None:
+        """Tell this Console whether its window sizes the guest display."""
+        self._send_control({"op": "qsm_display_role", "version": 1, "active": bool(active)})
 
     def _receive_cursor(self, cursor: GuestCursor) -> None:
         """Accept an ingress-loop cursor update and publish latest state.
@@ -3139,10 +3290,13 @@ class BrowserWebRtcBridge:
                 if self._input_watchdog is None:
                     self._input_watchdog = asyncio.create_task(self._watch_input())
                 self._ui_peer.announce()
+                if not self._closed and not self._input_ended:
+                    self.input.attach_size_console(self._input_state, self._display_size_role)
 
             @channel.on("close")
             def on_control_close() -> None:
                 self._input_ended = True
+                self.input.detach_size_console(self._input_state)
                 self._input_state.release()
                 self._set_lossless_ui(False)
             if getattr(channel, "readyState", None) == "open":
@@ -3931,6 +4085,7 @@ class BrowserWebRtcBridge:
         await self._ui_peer.close()
         # Release this browser's authority before any asynchronous teardown,
         # including when the shared producer stays alive for another viewer.
+        self.input.detach_size_console(self._input_state)
         self._input_state.release()
         if self._input_watchdog is not None:
             self._input_watchdog.cancel()
@@ -3950,6 +4105,7 @@ class BrowserWebRtcBridge:
             assert self._shared_media is not None
             self._shared_media.unsubscribe(self.video_track, self.audio_track,
                                            self._cursor_listener)
+            self._shared_media.unsubscribe_ui_info(self._ui_info_listener)
         if self._owns_input:
             self.input.close()
         await self._pc.close()
@@ -3985,6 +4141,7 @@ __all__ = [
     "PACKET_HEADER",
     "PACKET_IDR",
     "PACKET_MAGIC",
+    "PACKET_UI_INFO",
     "SharedMediaIngress",
     "UnixTapIngress",
     "UnixInputEgress",
