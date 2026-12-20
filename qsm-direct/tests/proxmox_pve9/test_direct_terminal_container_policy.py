@@ -67,7 +67,7 @@ class ContainerPolicyTests(unittest.TestCase):
         probe_error = terminal.DirectEncoderProbeError
         calls: list[int] = []
 
-        def refuse() -> object:
+        def refuse(**_kwargs: object) -> object:
             calls.append(1)
             raise probe_error("no direct HEVC encoder initialized (hevc_vaapi@/dev/dri/renderD128: "
                               "stream geometry 1466x686, not 1410x686)")

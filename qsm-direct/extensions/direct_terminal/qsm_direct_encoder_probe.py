@@ -187,10 +187,20 @@ def _candidates() -> tuple[DirectEncoderSelection, ...]:
     )
 
 
-def _hevc_candidates() -> tuple[DirectEncoderSelection, ...]:
+# HEVC encoders whose streams a browser has decoded end to end (Chrome on
+# Apple silicon with hevc_nvenc; Chrome on Intel with hevc_qsv and hevc_vaapi,
+# docs/rdp-hevc-receiver-20261105.json).  Automatic codec choice offers HEVC
+# only from these.  A V4L2 encoder (Qualcomm Iris) had not been: its 1280x798
+# stream left the owner's browser black at 0 fps on 2026-12-20 while its H.264
+# path is the ordinary one, so it serves HEVC only when a VM's policy asks
+# for HEVC.
+BROWSER_QUALIFIED_HEVC = frozenset({"hevc_nvenc", "hevc_qsv", "hevc_vaapi"})
+
+
+def _hevc_candidates(*, browser_qualified: bool = False) -> tuple[DirectEncoderSelection, ...]:
     """Return hardware-only HEVC candidates in stable preferred order."""
     vaapi = tuple(DirectEncoderSelection("hevc_vaapi", node) for node in _usable_render_nodes())
-    v4l2 = (DirectEncoderSelection("hevc_v4l2m2m"),) if _video_nodes_exist() else ()
+    v4l2 = (DirectEncoderSelection("hevc_v4l2m2m"),) if _video_nodes_exist() and not browser_qualified else ()
     return (
         DirectEncoderSelection("hevc_nvenc"),
         DirectEncoderSelection("hevc_qsv"),
@@ -310,14 +320,24 @@ def select_hardware_h264_encoder(*, run: Run = subprocess.run,
 def select_hardware_hevc_encoder(*, run: Run = subprocess.run,
                                  which: Which = shutil.which,
                                  timeout_seconds: float = _PROBE_TIMEOUT_SECONDS,
-                                 candidates: Sequence[DirectEncoderSelection] | None = None
+                                 candidates: Sequence[DirectEncoderSelection] | None = None,
+                                 browser_qualified: bool = False
                                  ) -> DirectEncoderSelection:
     """Return a verified hardware HEVC encoder, never a software substitute.
 
     HEVC is exposed to a browser only after this probe succeeds.  That keeps
     ``auto`` deterministic: a browser which advertises H.265 never receives
     an H.264 stream labelled as HEVC, and a node without a working accelerator
-    naturally falls back to the separately probed H.264 lane.
+    naturally falls back to the separately probed H.264 lane.  For the
+    automatic codec choice (``browser_qualified``) only the encoders in
+    BROWSER_QUALIFIED_HEVC are candidates.
     """
+    if candidates is None:
+        candidates = _hevc_candidates(browser_qualified=browser_qualified)
+    if browser_qualified:
+        candidates = tuple(c for c in candidates if c.encoder in BROWSER_QUALIFIED_HEVC)
+        if not candidates:
+            raise DirectEncoderProbeError(
+                "no browser-qualified hardware HEVC encoder (NVENC, QSV or VA-API) on this node")
     return _select(codec="hevc", run=run, which=which, timeout_seconds=timeout_seconds,
-                   candidates=candidates if candidates is not None else _hevc_candidates())
+                   candidates=candidates)

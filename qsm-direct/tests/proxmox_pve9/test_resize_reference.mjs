@@ -13,6 +13,10 @@
 //      display's current configuration.
 //   R4 nothing is re-sent on a timer or on input; the presented-frame lambda
 //      @0x7ffb1665e700 compares the next frame and does not re-send.
+// RESIZE-REVERT-1 departs from R4 once per request: a size the guest has not
+// presented after its hot-plug cycle is given back by one request for the size
+// it last presented (a display that accepts a size and then presents nothing,
+// VM 101's uniq-vgpu display on 2026-12-20, froze the console until then).
 // Error answers follow UIINFO-REFUSAL-1 (test_resize_refusal.mjs): Invalid is the
 // terminal answer for that size, Unsupported ends size requests, Failed is
 // retried within a fixed bound.
@@ -58,7 +62,7 @@ ${part("control.addEventListener('open',", "control.addEventListener('message',"
 ${part("control.addEventListener('message', (event) => {", '// aiortc closes every server-side data channel')}
 ${part('observer = new ResizeObserver(', '// A VM has one Display1 scanout')}
 ${part("video.addEventListener('resize', () => {", '// Control follows the pointer into the console')}
-return { input: () => noteGuestInput(), fullscreen: () => resizeConsole(true) };
+return { input: () => noteGuestInput(), fullscreen: () => resizeConsole(true), picture: () => noteVideoPicture() };
 `);
 
 const target = () => {
@@ -110,6 +114,7 @@ function harness({ box, display, decoded = true, opened = true, answer = () => '
     const present = (width, height) => {
         const firstFrame = !guest.decoded;
         guest.decoded = true;
+        state.picture();
         if (!firstFrame && guest.width === width && guest.height === height) { return; }
         guest.width = width; guest.height = height;
         video.emit('resize');
@@ -124,6 +129,12 @@ function harness({ box, display, decoded = true, opened = true, answer = () => '
             display_.accepted = size;
             display_.modeChanges += 1;
             popup.setTimeout(() => { if (display_.accepted === size) { present(width, height); } }, applyMs);
+        } else if (kind === 'freeze') {
+            // Accepted and switched to, then nothing is presented (the guest's
+            // new surfaces are refused); the old picture stays on screen.
+            if (size === display_.accepted) { display_.unchanged += 1; return; }
+            display_.accepted = size;
+            display_.modeChanges += 1;
         } else if (kind === 'invalid') {
             reply('refused', 'org.qemu.Display1.Error.Invalid', width, height);
         } else if (kind === 'failed') {
@@ -166,6 +177,10 @@ function harness({ box, display, decoded = true, opened = true, answer = () => '
         for (const observer of observers) { observer.fn([]); }
     };
     const sizes = () => sent.filter((m) => m.op === 'resize').map((m) => `${m.width}x${m.height}`);
+    // The guest drawing at its current size: a picture every 50 ms.
+    const drawing = (ms) => {
+        for (let t = 0; t < ms; t += 50) { state.picture(); tick(50); }
+    };
     // A user working in the console: pointer input every 100 ms, a layout
     // callback without a size change (toolbar reflow) every second.
     const work = (ms) => {
@@ -180,7 +195,7 @@ function harness({ box, display, decoded = true, opened = true, answer = () => '
     // Another Console's accepted size: qdev-host keeps it, the guest presents it.
     const other = (width, height) => { display_.accepted = `${width}x${height}`; present(width, height); };
     return { ...state, clock, sent, guest, video, status, counters, display: display_, tick, layout, sizes, work,
-        open, firstFrame, present, other, role, terminal };
+        drawing, open, firstFrame, present, other, role, terminal };
 }
 
 // An OS window drag: a new window size every stepMs.  rests maps a step index to
@@ -282,20 +297,80 @@ scenario('refused size (Invalid): no retry loop', () => {
     assert.match(h.status.textContent, /refused this window size/);
 });
 
-scenario('unapplied size (deployed 800x600 floor): no retry loop', () => {
+scenario('unapplied size (deployed 800x600 floor): given back once, no retry loop', () => {
     // R4 with the deployed qdev-host floor: a too-small size answered with success
     // but never applied is not re-sent on a timer, on input or on layout callbacks.
+    // RESIZE-REVERT-1: the still guest's own size is asked for once (the display
+    // answers it as unchanged) and the window size counts as refused.
     const h = harness({ box: [1280, 800], display: [1280, 800],
         answer: (size) => (size === '640x400' ? 'silent' : 'apply') });
     drag(h, path([1280, 800], [640, 400], 30));
     h.work(60_000);
-    assert.deepEqual(h.sizes(), ['640x400'], 'R4: an unapplied request is not retried');
+    assert.deepEqual(h.sizes(), ['640x400', '1280x800'], 'R4: an unapplied request is not retried; the shown size is asked for once');
     assert.equal(h.display.modeChanges, 0);
-    assert.match(h.status.textContent, /kept its own size/, 'the console says that the guest kept its size');
+    assert.equal(h.display.unchanged, 1, 'the display already had the shown size');
+    assert.match(h.status.textContent, /did not show this window size/, 'the console says that the guest did not show the size');
     // The next drag is a new request as usual.
     drag(h, path([640, 400], [1024, 640], 10));
     h.work(5_000);
-    assert.deepEqual(h.sizes(), ['640x400', '1024x640']);
+    assert.deepEqual(h.sizes(), ['640x400', '1280x800', '1024x640']);
+});
+
+scenario('accepted but never presented: the shown size again at the verify time', () => {
+    // RESIZE-REVERT-1, VM 101 on 2026-12-20: the display accepts 1732x1264, the
+    // guest switches to it and nothing is presented any more.  At the verify time
+    // the console asks once for 1280x798, so the guest leaves the size it cannot
+    // show; the window keeps its size scaled and nothing is re-sent afterwards.
+    const h = harness({ box: [1280, 798], display: [1280, 798],
+        answer: (size) => (size === '1732x1264' ? 'freeze' : 'apply') });
+    h.drawing(2_000);
+    drag(h, path([1280, 798], [1732, 1264], 30));
+    h.tick(1_000);
+    assert.deepEqual(h.sizes(), ['1732x1264']);
+    h.tick(3_900);
+    assert.deepEqual(h.sizes(), ['1732x1264'], 'nothing before the verify time');
+    h.tick(200);
+    assert.deepEqual(h.sizes(), ['1732x1264', '1280x798'], 'the presented size is asked for at the verify time');
+    assert.equal(h.display.accepted, '1280x798', 'the display no longer offers the size the guest could not show');
+    assert.equal(h.display.modeChanges, 2);
+    assert.match(h.status.textContent, /did not show this window size/);
+    h.work(60_000);
+    h.fullscreen();
+    h.work(5_000);
+    assert.deepEqual(h.sizes(), ['1732x1264', '1280x798'], 'neither size is asked for again');
+    // A new window size is a new request.
+    drag(h, path([1732, 1264], [1600, 1000], 10));
+    h.work(5_000);
+    assert.deepEqual(h.sizes(), ['1732x1264', '1280x798', '1600x1000']);
+    assert.deepEqual([h.guest.width, h.guest.height], [1600, 1000]);
+    assert.doesNotMatch(h.status.textContent, /did not show/, 'a presented size clears the explanation');
+});
+
+scenario('guest drawing at its old size: explained first, given back later', () => {
+    // RESIZE-REVERT-1: pictures keep coming at the old size (a busy guest that
+    // has not switched yet).  The verify time only explains; the size is given
+    // back at RESIZE_REVERT_MS, once.
+    const h = harness({ box: [1280, 800], display: [1280, 800],
+        answer: (size) => (size === '1600x900' ? 'silent' : 'apply') });
+    drag(h, path([1280, 800], [1600, 900], 20));
+    h.tick(1_000);
+    assert.deepEqual(h.sizes(), ['1600x900']);
+    h.drawing(5_000);
+    assert.deepEqual(h.sizes(), ['1600x900'], 'a guest still drawing is not reverted at the verify time');
+    assert.match(h.status.textContent, /kept its own size/);
+    h.drawing(5_100);
+    assert.deepEqual(h.sizes(), ['1600x900', '1280x800'], 'given back at the revert time');
+    h.drawing(30_000);
+    assert.deepEqual(h.sizes(), ['1600x900', '1280x800'], 'once');
+});
+
+scenario('slow guest within the verify time: no give-back', () => {
+    // A guest that presents the requested size within the verify window keeps it.
+    const h = harness({ box: [1280, 800], display: [1280, 800], applyMs: 3_500 });
+    drag(h, path([1280, 800], [1600, 900], 20));
+    h.work(30_000);
+    assert.deepEqual(h.sizes(), ['1600x900']);
+    assert.deepEqual([h.guest.width, h.guest.height], [1600, 900]);
 });
 
 scenario('Failed: bounded retry', () => {

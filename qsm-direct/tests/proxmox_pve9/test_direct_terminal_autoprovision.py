@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 import asyncio
+import contextlib
+import io
 import signal
 import subprocess
 from pathlib import Path
@@ -23,6 +25,8 @@ if str(IMPORT_ROOT) not in sys.path:
 
 if PACKAGE_LIBRARY:
     from direct_terminal.qsm_direct_encoder_probe import DirectEncoderSelection
+    import direct_terminal.qsm_direct_encoder_probe as probe_module
+    import direct_terminal.qsm_direct_terminal as terminal_module
     from direct_terminal.qsm_direct_terminal import (DirectSession, DirectSessionManager,
                                                      DirectVmTransport, _managed_display_enabled, _managed_display_profile,
                                                      _managed_guest_channel_enabled,
@@ -30,6 +34,8 @@ if PACKAGE_LIBRARY:
                                                      DirectTerminalError)
 else:
     from extensions.direct_terminal.qsm_direct_encoder_probe import DirectEncoderSelection
+    import extensions.direct_terminal.qsm_direct_encoder_probe as probe_module
+    import extensions.direct_terminal.qsm_direct_terminal as terminal_module
     from extensions.direct_terminal.qsm_direct_terminal import (DirectSession, DirectSessionManager,
                                                                  DirectVmTransport, _managed_display_enabled, _managed_display_profile,
                                                                  _managed_guest_channel_enabled,
@@ -680,7 +686,7 @@ class DirectTerminalAutoprovisionTests(unittest.TestCase):
             try:
                 # Cached selections stand in for the ffmpeg probes.
                 manager._auto_encoders["h264"] = DirectEncoderSelection("libx264")
-                manager._auto_encoders["hevc"] = DirectEncoderSelection("hevc_nvenc")
+                manager._auto_encoders["hevc:auto"] = DirectEncoderSelection("hevc_nvenc")
                 codec, selection = manager._codec_for_offer(offer, {"QSM_DIRECT_CODEC": "auto"})
                 self.assertEqual(codec, "hevc")
                 self.assertEqual(selection, DirectEncoderSelection("hevc_nvenc"))
@@ -693,6 +699,57 @@ class DirectTerminalAutoprovisionTests(unittest.TestCase):
                 with self.assertRaisesRegex(DirectTerminalError, "does not offer WebRTC HEVC"):
                     manager._codec_for_offer(h264_only, {"QSM_DIRECT_CODEC": "hevc"})
             finally:
+                manager.close()
+
+    def test_automatic_codec_policy_takes_hevc_only_from_a_browser_qualified_encoder(self) -> None:
+        """On a node whose only HEVC encoder is V4L2 (A16's Iris), Automatic streams H.264.
+
+        VM 101 on 2026-12-20: Automatic chose hevc_v4l2m2m and the owner's browser
+        showed black at 0 fps; HEVC from it is served only for a VM whose policy
+        asks for HEVC.
+        """
+        offer = ("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+                 "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\nc=IN IP4 0.0.0.0\r\n"
+                 "a=rtpmap:96 H265/90000\r\na=rtpmap:97 H264/90000\r\n"
+                 "a=fmtp:97 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n")
+        seen: list[bool] = []
+
+        def hevc_probe(*, browser_qualified: bool = False) -> DirectEncoderSelection:
+            seen.append(browser_qualified)
+            # The real candidates of a node with /dev/video* and no GPU encoder.
+            candidates = (DirectEncoderSelection("hevc_v4l2m2m"),)
+            if browser_qualified:
+                candidates = tuple(c for c in candidates if c.encoder in probe_module.BROWSER_QUALIFIED_HEVC)
+            if not candidates:
+                raise terminal_module.DirectEncoderProbeError("no browser-qualified hardware HEVC encoder")
+            return candidates[0]
+
+        with tempfile.TemporaryDirectory(prefix="qsm-direct-codec-policy.") as temporary:
+            root = Path(temporary)
+            for name in ("instances", "qemu-server", "sessions", "display"):
+                (root / name).mkdir(mode=0o700)
+            manager = DirectSessionManager(
+                instance_directory=root / "instances",
+                runtime_directory=root / "sessions",
+                vm_runtime_directory=root / "display",
+                pve_config_directory=root / "qemu-server",
+                local_node=None,
+            )
+            original = terminal_module.select_hardware_hevc_encoder
+            terminal_module.select_hardware_hevc_encoder = hevc_probe
+            stderr = io.StringIO()
+            try:
+                manager._auto_encoders["h264"] = DirectEncoderSelection("h264_v4l2m2m")
+                with contextlib.redirect_stderr(stderr):
+                    for _ in range(2):
+                        codec, selection = manager._codec_for_offer(offer, {"QSM_DIRECT_CODEC": "auto"})
+                        self.assertEqual((codec, selection), ("h264", DirectEncoderSelection("h264_v4l2m2m")))
+                    codec, selection = manager._codec_for_offer(offer, {"QSM_DIRECT_CODEC": "hevc"})
+                self.assertEqual((codec, selection), ("hevc", DirectEncoderSelection("hevc_v4l2m2m")))
+                self.assertEqual(seen, [True, False], "each decision is probed once")
+                self.assertEqual(stderr.getvalue().count("HEVC is not offered automatically"), 1)
+            finally:
+                terminal_module.select_hardware_hevc_encoder = original
                 manager.close()
 
     def test_connected_browser_session_is_not_closed_by_the_idle_lease(self) -> None:

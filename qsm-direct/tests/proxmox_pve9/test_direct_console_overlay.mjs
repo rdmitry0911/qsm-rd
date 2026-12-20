@@ -117,8 +117,10 @@ assert.match(source, /const action = document\.exitFullscreen\(\);/,
     'Escape in full screen must explicitly request the native popup exit');
 assert.match(source, /Guest display kept its own size\. If the guest is asleep or locked, move the mouse or press a key here\./,
     'a missed guest resize must be visible and name the wake action rather than silently leaving a letterboxed console');
-assert.match(source, /if \(guestAsleepHint \|\| guestFrameIsDark\(\) === null\) \{ return; \}\s*status\.textContent = gettext\('Guest display kept its own size\./,
-    'an unapplied size request is explained once, deferring to the sleep hint or to a missing picture');
+assert.match(source, /if \(guestAsleepHint \|\| guestFrameIsDark\(\) === null\) \{ return; \}\s*const now = Date\.now\(\);[\s\S]{0,400}?revertResize\(size, value\.fps\);[\s\S]{0,120}?status\.textContent = gettext\('Guest display kept its own size\./,
+    'an unapplied size request is given back or explained, deferring to the sleep hint or to a missing picture');
+assert.match(source, /const revertResize = \(size, fps\) => \{[\s\S]*?if \(!send\(\{ op: 'resize', width, height, fps \}\)\) \{ return; \}[\s\S]*?refusedResizeSize = size;/,
+    'RESIZE-REVERT-1: the shown size is asked for once and the unshown window size counts as refused');
 // UIINFO-CADENCE-1 (test_resize_reference.mjs): the reference UI never re-sends
 // a size request on a timer or on input; the display keeps it for a waking guest.
 assert.doesNotMatch(source, /retryStalledResize|resizeStalled|stalledRetryCount/,

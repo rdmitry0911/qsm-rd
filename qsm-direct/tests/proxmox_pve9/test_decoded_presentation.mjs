@@ -132,7 +132,7 @@ for (const failure of ['api', 'constructor', 'metadata', 'bad-rtp', 'silence', '
     const handoff = vm.createContext({ videoRegions: region, document: { hidden: false },
         exactRenderer: { enabled: true, videoFrame: rtp => advances.push(rtp) },
         exactCompositor: { capture: () => captures.push(true) },
-        syncExactGeometry() {}, reportVideoPresented: rtp => reports.push(rtp),
+        syncExactGeometry() {}, reportVideoPresented: rtp => reports.push(rtp), noteVideoPicture() {},
     });
     const start = source.indexOf('        let presentationRtp = null');
     const finish = source.indexOf('        const decodedPresenter = ', start);

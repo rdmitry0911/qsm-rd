@@ -4789,6 +4789,7 @@
             }
         };
         const presentVideoFrame = (rtp, now, image = null) => {
+            noteVideoPicture();
             if (presentationRtp !== null) {
                 const distance = (rtp - presentationRtp) >>> 0;
                 // HTML video can still be behind when the decoded reader
@@ -4815,6 +4816,7 @@
         if (typeof video.requestVideoFrameCallback === 'function') {
             const presented = (_now, metadata) => {
                 if (closed) { return; }
+                noteVideoPicture();
                 const frameSupport = Number.isInteger(metadata.rtpTimestamp);
                 if (exactFrameSupport !== frameSupport) {
                     exactFrameSupport = frameSupport; updateExactPreference();
@@ -5044,7 +5046,7 @@
         const settingsHint = document.createElement('p');
         settingsHint.textContent = VIEWER?.standalone
             ? gettext('Display controls are saved only in this browser. The console server sets the encoder, bitrate and frame rate when it starts.')
-            : gettext('Display controls are saved only in this browser. The guest media policy is saved on this Proxmox node. Changes apply after all consoles for this guest are closed and a new connection is opened.');
+            : gettext('Display controls are saved only in this browser. The guest media policy is saved on this Proxmox node when a field changes. Changes apply after all consoles for this guest are closed and a new connection is opened.');
         settingsHint.style.cssText = 'margin:0 0 10px;color:#cbd5e1;line-height:1.35';
         const mediaPolicyTitle = document.createElement('div');
         mediaPolicyTitle.textContent = gettext('This guest — media policy');
@@ -5104,6 +5106,12 @@
         adaptiveRateStatus.style.gridColumn = '1 / -1';
         adaptiveRateStatus.textContent = gettext('Video bitrate adapts automatically to network conditions.');
         mediaPolicyForm.append(adaptiveRateStatus);
+        // The outcome of the last save of the policy on the node.
+        const mediaPolicyResult = document.createElement('p');
+        mediaPolicyResult.id = 'qsm-direct-media-policy-result';
+        mediaPolicyResult.setAttribute('role', 'status');
+        mediaPolicyResult.style.cssText = 'grid-column:1 / -1;margin:0;color:#cbd5e1;line-height:1.35';
+        mediaPolicyForm.append(mediaPolicyResult);
         let videoRateSequence = -1;
         let videoRateNow = null;
         const acceptVideoRate = (message) => {
@@ -5590,6 +5598,23 @@
         // How long after a size request the guest has had its hot-plug cycle;
         // a picture still at the old size then is explained, not re-requested.
         const RESIZE_VERIFY_MS = 4000;
+        // RESIZE-REVERT-1: a size the guest has not presented by then is
+        // given back.  A display can accept a size, switch the guest to it and
+        // then present nothing (VM 101's uniq-vgpu display, 2026-12-20: the
+        // guest's new surfaces were refused and the picture froze until
+        // 1280x798 was asked for again).  When no picture has come for
+        // RESIZE_STALL_MS at the verify time the guest is not drawing at its
+        // old size either, so the console asks at once for the size it last
+        // presented; a guest that keeps drawing at its old size gets until
+        // RESIZE_REVERT_MS.  Either way that request is sent once, leaves the
+        // display's mode list at a size the guest showed, and the window's size
+        // counts as refused (scaled, not asked again until the window changes).
+        // A guest that is asleep or shows no picture keeps the pending size.
+        const RESIZE_STALL_MS = 2000;
+        const RESIZE_REVERT_MS = 10000;
+        // When the console last presented a decoded picture (any size).
+        let lastVideoPictureAt = 0;
+        const noteVideoPicture = () => { lastVideoPictureAt = Date.now(); };
         // Display1 Error.Failed is transient: the same size is asked again,
         // once per Failed answer, at most this many times.
         const RESIZE_FAILED_RETRIES = 3;
@@ -5775,6 +5800,8 @@
         // own smaller size.
         let lastAppliedSize = '';
         let mediaPolicyLoading = false;
+        // The node's policy is in the form: a change of a field saves it.
+        let mediaPolicyLoaded = false;
         const cancelToolbarReveal = () => {
             if (toolbarRevealTimer !== null) {
                 popup.clearTimeout(toolbarRevealTimer);
@@ -6447,6 +6474,8 @@
                 codecInput.value = value.codec;
                 encoderInput.value = value.encoder;
                 bitrateInput.value = String(value.bitrate / 1000);
+                mediaPolicyLoaded = true;
+                mediaPolicyResult.textContent = '';
             } catch (_error) {
                 // A Console-only user may read an older node during a rolling
                 // upgrade. Keep the active console usable and make the policy
@@ -6461,39 +6490,63 @@
                 saveMediaPolicy.disabled = false;
             }
         };
-        saveMediaPolicy.addEventListener('click', async () => {
+        // The policy is saved on the node as soon as a field changes (on
+        // 2026-12-20 a codec chosen in this panel never reached the node: only
+        // the button saved, while every other field of the panel applies on
+        // change).  The outcome stays written under the form.
+        const showMediaPolicyResult = (text) => {
+            mediaPolicyResult.textContent = text;
+            status.textContent = text;
+        };
+        let mediaPolicySaveAgain = false;
+        const saveVmMediaPolicy = async () => {
+            if (VIEWER?.standalone) { return; }
             const bitrateMbit = Number(bitrateInput.value);
             const bitrate = Math.round(bitrateMbit * 1000);
             if (!Number.isFinite(bitrateMbit) || bitrateMbit < 0.5 || bitrateMbit > 100 || !Number.isInteger(bitrate) || bitrate < 500 || bitrate > 100000) {
-                status.textContent = gettext('Video bitrate must be between 0.5 and 100 Mbit/s.');
+                showMediaPolicyResult(gettext('Video bitrate must be between 0.5 and 100 Mbit/s.'));
                 return;
             }
-            if (mediaPolicyLoading || !['auto', 'h264', 'hevc'].includes(codecInput.value) ||
-                !['auto', 'hardware', 'software'].includes(encoderInput.value) ||
-                (codecInput.value === 'hevc' && encoderInput.value === 'software')) { return; }
+            if (!['auto', 'h264', 'hevc'].includes(codecInput.value) ||
+                !['auto', 'hardware', 'software'].includes(encoderInput.value)) { return; }
+            if (codecInput.value === 'hevc' && encoderInput.value === 'software') {
+                showMediaPolicyResult(gettext('HEVC needs a hardware encoder: choose Automatic or Hardware only. Not saved.'));
+                return;
+            }
+            // A change made while a save is in flight is saved after it.
+            if (mediaPolicyLoading) { mediaPolicySaveAgain = true; return; }
             mediaPolicyLoading = true;
-            codecInput.disabled = true;
-            encoderInput.disabled = true;
-            bitrateInput.disabled = true;
             saveMediaPolicy.disabled = true;
+            mediaPolicyResult.textContent = gettext('Saving guest media policy on this node…');
             try {
                 const value = await mediaPolicyRequest('PUT', {
                     codec: codecInput.value, encoder: encoderInput.value, bitrate,
                 });
                 if (!validVmMediaPolicy(value)) { throw new Error('invalid saved VM media policy'); }
-                encoderInput.value = value.encoder;
-                bitrateInput.value = String(value.bitrate / 1000);
-                status.textContent = gettext('Guest media policy saved. Close all consoles for this guest and reconnect to apply it.');
-            } catch (_error) {
-                status.textContent = gettext('Could not save guest media policy. Guest configuration permission is required.');
+                if (!mediaPolicySaveAgain) {
+                    codecInput.value = value.codec;
+                    encoderInput.value = value.encoder;
+                    bitrateInput.value = String(value.bitrate / 1000);
+                }
+                showMediaPolicyResult(gettext('Guest media policy saved on this node. Close all consoles for this guest and reconnect to apply it.'));
+            } catch (error) {
+                const reason = error && error.status === 401 || error && error.status === 403
+                    ? gettext('Guest configuration permission (VM.Config.Options) is required.')
+                    : `${gettext('The node did not take it')}${error && error.message ? ` (${String(error.message).slice(0, 80)})` : ''}.`;
+                showMediaPolicyResult(`${gettext('Could not save guest media policy.')} ${reason}`);
             } finally {
                 mediaPolicyLoading = false;
-                codecInput.disabled = false;
-                encoderInput.disabled = false;
-                bitrateInput.disabled = false;
                 saveMediaPolicy.disabled = false;
             }
-        });
+            if (mediaPolicySaveAgain && !closed) {
+                mediaPolicySaveAgain = false;
+                void saveVmMediaPolicy();
+            }
+        };
+        saveMediaPolicy.addEventListener('click', () => { void saveVmMediaPolicy(); });
+        for (const input of [codecInput, encoderInput, bitrateInput]) {
+            input.addEventListener('change', () => { if (!mediaPolicyLoaded) { return; } void saveVmMediaPolicy(); });
+        }
         const copyToBrowser = async (text) => {
             if (!popup.navigator.clipboard || !popup.navigator.clipboard.writeText) {
                 throw new Error('browser clipboard access is unavailable');
@@ -7328,11 +7381,13 @@
                     lastResize = identity;
                     lastResizeSentAt = Date.now();
                     lastRequestedSize = size;
-                    // The next presented picture answers the request.  One
-                    // look after the guest's hot-plug cycle only explains a
-                    // picture still at the old size; it never asks again.
+                    // The next presented picture answers the request.  A look
+                    // after the guest's hot-plug cycle explains a picture still
+                    // at the old size, and gives a size the guest did not show
+                    // back (RESIZE-REVERT-1); the requested size is never
+                    // asked for again.
                     if (resizeRetryTimer !== null) { popup.clearTimeout(resizeRetryTimer); }
-                    resizeRetryTimer = popup.setTimeout(() => {
+                    const verify = () => {
                         resizeRetryTimer = null;
                         if (closed || pendingResizeIdentity !== identity) { return; }
                         const shown = `${remoteVideoWidth()}x${remoteVideoHeight()}`;
@@ -7342,10 +7397,21 @@
                         // whose session is locked or whose output is off; it
                         // applies the display's pending mode when it wakes.
                         if (guestAsleepHint || guestFrameIsDark() === null) { return; }
+                        const now = Date.now();
+                        const stalled = now - Math.max(lastVideoPictureAt, lastResizeSentAt) >= RESIZE_STALL_MS;
+                        if (lastAppliedSize && (stalled || now - lastResizeSentAt >= RESIZE_REVERT_MS - 50)) {
+                            revertResize(size, value.fps);
+                            return;
+                        }
                         status.textContent = gettext('Guest display kept its own size. If the guest is asleep or locked, move the mouse or press a key here.');
                         if (!resizeStatusShown) { revealToolbar(); }
                         resizeStatusShown = true;
-                    }, RESIZE_VERIFY_MS);
+                        if (lastAppliedSize) {
+                            resizeRetryTimer = popup.setTimeout(verify,
+                                Math.max(0, lastResizeSentAt + RESIZE_REVERT_MS - now));
+                        }
+                    };
+                    resizeRetryTimer = popup.setTimeout(verify, RESIZE_VERIFY_MS);
                 };
                 if (resizeTimer !== null) { popup.clearTimeout(resizeTimer); resizeTimer = null; }
                 if (immediate) { dispatch(); }
@@ -7363,6 +7429,23 @@
                 refusedResizeSize = '';
                 resizeRefusalText = '';
                 if (resizeStatusShown) { resizeStatusShown = false; updateMediaStatus(); }
+            };
+            // RESIZE-REVERT-1: the guest did not present `size`.  Ask once for
+            // the size it last presented, so the display does not keep the
+            // guest in a mode it cannot show, and treat `size` as refused: the
+            // picture is scaled into the window until the window changes.
+            const revertResize = (size, fps) => {
+                const match = /^(\d+)x(\d+)$/.exec(lastAppliedSize);
+                if (closed || displayPassive || !match) { return; }
+                const width = Number(match[1]), height = Number(match[2]);
+                if (!send({ op: 'resize', width, height, fps })) { return; }
+                pendingResizeIdentity = '';
+                lastResizeSentAt = Date.now();
+                refusedResizeSize = size;
+                resizeRefusalText = gettext('The guest display did not show this window size, so the console asked for its previous size again; the picture is scaled.');
+                if (!guestAsleepHint) { status.textContent = resizeRefusalText; }
+                if (!resizeStatusShown) { revealToolbar(); }
+                resizeStatusShown = true;
             };
             // The worker relays the display's error reply to a size request,
             // keyed by its D-Bus error name; the message is only shown.

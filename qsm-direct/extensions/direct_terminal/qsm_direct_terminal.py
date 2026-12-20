@@ -1468,7 +1468,8 @@ class DirectSessionManager:
         # nodes naturally advertise HEVC only where it can be used.
         self._auto_encoders: dict[str, DirectEncoderSelection] = {}
         # Why the automatic HEVC lane was refused, probed once like a success.
-        self._hevc_unavailable: str | None = None
+        # Why HEVC is not offered, per selection ("hevc", "hevc:auto").
+        self._hevc_unavailable: dict[str, str] = {}
         self._vm_locks: dict[int, asyncio.Lock] = {}
         self._closed = False
         self._transport_reconcile_future: Future[None] | None = None
@@ -2069,8 +2070,13 @@ class DirectSessionManager:
         if identifier in self._sessions and not self._closed:
             asyncio.create_task(self._close_session(identifier))
 
-    def _select_encoder(self, codec: str, policy: dict[str, str]) -> DirectEncoderSelection:
-        """Resolve a verified encoder matching one negotiated browser codec."""
+    def _select_encoder(self, codec: str, policy: dict[str, str], *,
+                        automatic: bool = False) -> DirectEncoderSelection:
+        """Resolve a verified encoder matching one negotiated browser codec.
+
+        ``automatic``: the VM's codec policy is Automatic, so HEVC comes only
+        from an encoder a browser has decoded (BROWSER_QUALIFIED_HEVC).
+        """
         configured_encoder = policy.get("QSM_DIRECT_ENCODER") or "auto"
         encoder_mode = policy.get("QSM_DIRECT_ENCODER_MODE") or "auto"
         if codec not in {"h264", "hevc"}:
@@ -2085,23 +2091,28 @@ class DirectSessionManager:
         if codec == "hevc":
             if encoder_mode == "software":
                 raise DirectTerminalError("direct-terminal HEVC requires a hardware encoder")
-            cached = self._auto_encoders.get("hevc")
+            key = "hevc:auto" if automatic else "hevc"
+            cached = self._auto_encoders.get(key)
             if cached is not None:
                 return cached
-            if getattr(self, "_hevc_unavailable", None) is not None:
+            unavailable = getattr(self, "_hevc_unavailable", None)
+            if not isinstance(unavailable, dict):
+                unavailable = self._hevc_unavailable = {}
+            if key in unavailable:
                 raise DirectTerminalError("direct-terminal has no usable hardware HEVC encoder")
             try:
                 # HEVC deliberately has no software fallback: its automatic
                 # selection promise means a working accelerator was verified.
-                selection = select_hardware_hevc_encoder()
+                selection = select_hardware_hevc_encoder(browser_qualified=automatic)
             except DirectEncoderProbeError as error:
                 # ``auto`` then streams H.264.  The refusal is a property of
                 # this node's encoder stack, so it is decided (and named) once
                 # instead of re-probing the accelerators on every Console.
-                self._hevc_unavailable = str(error)
-                print(f"qsm-direct-terminal: {error}; HEVC is not offered", file=sys.stderr, flush=True)
+                unavailable[key] = str(error)
+                print(f"qsm-direct-terminal: {error}; HEVC is not offered"
+                      + (" automatically" if automatic else ""), file=sys.stderr, flush=True)
                 raise DirectTerminalError("direct-terminal has no usable hardware HEVC encoder") from error
-            self._auto_encoders["hevc"] = selection
+            self._auto_encoders[key] = selection
             return selection
         if encoder_mode == "software":
             return DirectEncoderSelection("libx264")
@@ -2135,7 +2146,7 @@ class DirectSessionManager:
         offered = BrowserWebRtcBridge.offered_video_codecs(sdp)
         if preference in {"auto", "hevc"} and "hevc" in offered:
             try:
-                return "hevc", self._select_encoder("hevc", policy)
+                return "hevc", self._select_encoder("hevc", policy, automatic=preference == "auto")
             except DirectTerminalError:
                 if preference == "hevc":
                     raise

@@ -164,6 +164,26 @@ class DirectEncoderProbeTests(unittest.TestCase):
         self.assertIn("-zerolatency", calls[0])
         self.assertEqual(calls[0][-2], "hevc")
 
+    def test_automatic_hevc_never_selects_an_encoder_no_browser_decoded(self) -> None:
+        # A16 (2026-12-20): hevc_v4l2m2m passed this probe, yet the owner's
+        # browser showed its stream black at 0 fps.
+        self.assertEqual(probe.BROWSER_QUALIFIED_HEVC, frozenset({"hevc_nvenc", "hevc_qsv", "hevc_vaapi"}))
+        calls: list[list[str]] = []
+
+        def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            del kwargs
+            calls.append(command)
+            return success(command)
+
+        with self.assertRaisesRegex(probe.DirectEncoderProbeError, "no browser-qualified hardware HEVC encoder"):
+            probe.select_hardware_hevc_encoder(run=run, which=which, browser_qualified=True,
+                                               candidates=(probe.DirectEncoderSelection("hevc_v4l2m2m"),))
+        self.assertEqual(calls, [], "nothing is probed for it")
+        selected = probe.select_hardware_hevc_encoder(
+            run=run, which=which, browser_qualified=True,
+            candidates=(probe.DirectEncoderSelection("hevc_v4l2m2m"), probe.DirectEncoderSelection("hevc_nvenc")))
+        self.assertEqual(selected, probe.DirectEncoderSelection("hevc_nvenc"))
+
     def test_probe_size_exposes_padded_coded_pictures(self) -> None:
         # Not a multiple of 64 wide nor of 8 high, and even for 4:2:0.
         self.assertNotEqual(probe._PROBE_WIDTH % 64, 0)
@@ -233,6 +253,8 @@ class DirectEncoderProbeTests(unittest.TestCase):
                              ["h264_nvenc", "h264_qsv", "h264_vaapi", "h264_v4l2m2m", "libx264"])
             self.assertEqual([c.encoder for c in probe._hevc_candidates()],
                              ["hevc_nvenc", "hevc_qsv", "hevc_vaapi", "hevc_v4l2m2m"])
+            self.assertEqual([c.encoder for c in probe._hevc_candidates(browser_qualified=True)],
+                             ["hevc_nvenc", "hevc_qsv", "hevc_vaapi"])
             probe._video_nodes_exist = lambda: False  # type: ignore[assignment]
             self.assertNotIn("h264_v4l2m2m", [c.encoder for c in probe._candidates()])
             self.assertNotIn("hevc_v4l2m2m", [c.encoder for c in probe._hevc_candidates()])

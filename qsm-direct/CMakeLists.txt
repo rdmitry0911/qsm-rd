@@ -382,7 +382,7 @@ if(BUILD_TESTING)
                     -s ${CMAKE_CURRENT_SOURCE_DIR}/tests/browser_bridge -p test_two_console_headless.py -v)
             set_tests_properties(qsm_two_console_headless PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
-            foreach(browser_test file_manager exact_ui decoded_presentation local_cursor receiver_playout video_presentation video_received pointer_pacing touch_gestures keyboard_state keyboard_capture mouse_state host_shortcuts resize_refusal resize_reference)
+            foreach(browser_test file_manager exact_ui decoded_presentation local_cursor receiver_playout video_presentation video_received pointer_pacing touch_gestures keyboard_state keyboard_capture mouse_state host_shortcuts resize_refusal resize_reference media_policy_save)
                 add_test(NAME qsm_${browser_test}
                     COMMAND ${QSM_DIRECT_NODE_EXECUTABLE}
                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/proxmox_pve9/test_${browser_test}.mjs)
