@@ -349,6 +349,7 @@ struct LoopbackGuest {
     double units_per_pixel {7.0};
     double x {300.0}, y {200.0};
     std::atomic<bool> stop {false};
+    std::atomic<bool> asleep {false};   // a sleeping display: touches move nothing
     std::atomic<int> button {0};
     std::atomic<std::int32_t> button_x {-1}, button_y {-1};
     std::thread thread;
@@ -378,7 +379,7 @@ struct LoopbackGuest {
             } else if (event.type == EV_SYN) {
                 const bool one = ids[0] >= 0 && ids[1] < 0;
                 touch_frames = one && ids[0] == last_id ? touch_frames + 1 : (one ? 1 : 0);
-                if (one && touch_frames >= 3) {
+                if (one && touch_frames >= 3 && !asleep.load()) {
                     // The simulated guest's acceleration (8 ms frames).
                     const double travel = std::hypot(px[0] - last_x, py[0] - last_y);
                     const double accel = 1.0 + 0.6 * std::pow(travel / 8.0, 1.5);
@@ -501,6 +502,47 @@ void test_a_pointer_position_that_does_not_follow_ends_the_servo() {
     devices.stop();
 }
 
+void test_a_pointer_that_starts_to_follow_brings_the_servo_back() {
+    // 2026-12-21, VM 104: the display slept when the console came, so the
+    // first touches moved nothing and the worker went open loop.  After the
+    // guest woke, the replayed movement drifted its pointer to the screen's
+    // left edge while the browser's pointer was in the middle.  Once the
+    // pointer follows the replay, the servo steers onto the browser again.
+    Pipe trackpad;
+    LoopbackGuest guest;
+    guest.read_fd = trackpad.read_fd;
+    guest.asleep = true;
+    qmdp::ConsoleInputDevices devices(qmdp::UniqueFd {}, std::move(trackpad.write_fd), {},
+                                      {}, [] { return true; });
+    guest.devices = &devices;
+    devices.start();
+    guest.thread = std::thread(&LoopbackGuest::run, &guest);
+    std::this_thread::sleep_for(20ms);
+    devices.point(1700, 900);
+    for (int wait = 0; wait < 300 && !devices.stats().open_loop; ++wait) { std::this_thread::sleep_for(10ms); }
+    CHECK(devices.stats().open_loop);
+    guest.asleep = false;                          // the display wakes
+    for (int step = 1; step <= 40; ++step) {      // the browser goes on, 400 px right
+        devices.point(1700 + 10 * step, 900);
+        std::this_thread::sleep_for(12ms);
+    }
+    for (int wait = 0; wait < 300 && devices.stats().open_loop; ++wait) { std::this_thread::sleep_for(10ms); }
+    CHECK(!devices.stats().open_loop && devices.stats().open_loop_recoveries == 1U);
+    // The pointer, still near where it slept, crosses most of the screen.
+    std::this_thread::sleep_for(3000ms);
+    devices.point(2100, 900);
+    devices.button(0U, true);
+    devices.button(0U, false);
+    for (int wait = 0; wait < 300 && guest.button_x.load() < 0; ++wait) { std::this_thread::sleep_for(10ms); }
+    CHECK(std::abs(guest.button_x.load() - 2100) <= 2 && std::abs(guest.button_y.load() - 900) <= 2);
+    if (std::abs(guest.button_x.load() - 2100) > 2 || std::abs(guest.button_y.load() - 900) > 2) {
+        std::cerr << "click at " << guest.button_x.load() << ',' << guest.button_y.load() << '\n';
+    }
+    devices.stop();
+    guest.stop = true;
+    guest.thread.join();
+}
+
 void test_a_hidden_pointer_is_not_steered_on() {
     // macOS hides its pointer while typing; MouseSet then says on=0 and the
     // position means nothing: the browser's movement is replayed.
@@ -536,6 +578,7 @@ int main() {
     test_keys_go_out_only_while_the_guest_holds_the_keyboard();
     test_a_click_lands_where_the_browser_points();
     test_a_pointer_position_that_does_not_follow_ends_the_servo();
+    test_a_pointer_that_starts_to_follow_brings_the_servo_back();
     test_a_hidden_pointer_is_not_steered_on();
     if (failures != 0) {
         std::cerr << failures << " console input check(s) failed\n";

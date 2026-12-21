@@ -118,6 +118,8 @@ public:
     // ... one frame of it at a time; empty when nothing is left.
     [[nodiscard]] std::vector<TimedFrame> tick_travel();
     [[nodiscard]] bool travel_pending() const noexcept;
+    // The servo takes over: the replayed way is no longer owed.
+    void drop_travel() noexcept { travel_x_ = travel_y_ = 0.0; }
     // How far the finger went (units, net) and the pointer went (pixels, net)
     // over a window of frames: corrects the gain.  Net, not path: a pointer
     // that swings about its target moves the finger a lot and gets nowhere.

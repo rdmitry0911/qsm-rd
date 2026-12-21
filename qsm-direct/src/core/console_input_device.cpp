@@ -312,6 +312,9 @@ void ConsoleInputDevices::execute(const Command& command) {
         }
         last_point_ = std::pair {command.a, command.b};
         target_ = last_point_;
+        // Steering onto the position: a movement still owed from a hidden
+        // pointer would push it off again after it arrived.
+        if (closed_loop) { gestures_.drop_travel(); }
         servo_active_ = closed_loop;
         last_pointer_activity_ = now;
         return;
@@ -418,10 +421,63 @@ void ConsoleInputDevices::pointer_ticks(Clock::time_point now) {
     } else if (gestures_.travel_pending()) {
         write_frames(gestures_.tick_travel());
         last_pointer_activity_ = Clock::now();
+        if (open_loop_) { watch_open_loop(last_pointer_activity_); }
     } else if (gestures_.scroll_pending()) {
         write_frames(gestures_.tick_scroll());
         last_scroll_ = Clock::now();
     }
+}
+
+// Open loop is not for good.  A pointer that stood still can start to follow:
+// on 2026-12-21 VM 104's display was asleep when a console came, the first
+// touches did not move its pointer, and the whole session then replayed the
+// browser's movement through the guest's acceleration, so the guest's pointer
+// drifted to the screen's edge while the browser's was in the middle.  The
+// replayed travel is measured in the servo's windows; a pointer that goes its
+// way brings the servo back onto the browser's position.  A placeholder
+// position never moves and stays in open loop.
+void ConsoleInputDevices::watch_open_loop(Clock::time_point now) {
+    std::int32_t x = 0, y = 0;
+    bool visible = true;
+    {
+        std::lock_guard lock(mutex_);
+        x = cursor_x_;
+        y = cursor_y_;
+        visible = cursor_visible_;
+    }
+    const auto elapsed = now - window_start_;
+    const auto restart = [&] {
+        window_open_ = visible;
+        window_start_ = now;
+        window_cursor_x_ = x;
+        window_cursor_y_ = y;
+        window_dx_ = window_dy_ = 0.0;
+    };
+    // A hidden pointer's position says nothing, and a window left open over
+    // a pause in the movement would count other devices' way too.
+    if (!visible || !window_open_ || elapsed >= 3 * servo_window) {
+        restart();
+        return;
+    }
+    if (elapsed < servo_window) { return; }
+    const double mx = x - window_cursor_x_, my = y - window_cursor_y_;
+    const bool followed = std::hypot(window_dx_, window_dy_) >= still_window_units && std::hypot(mx, my) >= 1.0 &&
+                          mx * window_dx_ + my * window_dy_ > 0.0;
+    if (!followed) {
+        restart();
+        return;
+    }
+    open_loop_ = false;
+    still_windows_ = 0;
+    window_open_ = false;
+    gestures_.drop_travel();
+    target_ = last_point_;
+    servo_active_ = target_.has_value();
+    std::cerr << "QSM_DIRECT_CONSOLE_INPUT pointer=closed-loop (the guest's pointer follows the clickpad again: "
+                 "steering onto the browser's position)\n" << std::flush;
+    std::lock_guard lock(mutex_);
+    stats_.open_loop = false;
+    ++stats_.open_loop_recoveries;
 }
 
 void ConsoleInputDevices::idle(Clock::time_point now) {

@@ -81,8 +81,10 @@ public:
         bool keyboard_attached {};
         bool trackpad_attached {};
         // The guest's pointer did not follow the clickpad: the browser's
-        // movement is replayed instead of steering onto its position.
+        // movement is replayed instead of steering onto its position.  It
+        // ends when the pointer follows the replayed movement.
         bool open_loop {};
+        std::uint64_t open_loop_recoveries {};
     };
     [[nodiscard]] Stats stats() const;
 
@@ -100,6 +102,8 @@ private:
     void servo(Clock::time_point now);
     void converge(Clock::time_point deadline);
     void pointer_ticks(Clock::time_point now);
+    // In open loop: does the guest's pointer follow the replayed travel now?
+    void watch_open_loop(Clock::time_point now);
     void idle(Clock::time_point now);
     void write_frames(const std::vector<TimedFrame>& frames);
     void write_key(std::uint16_t code, bool down);
