@@ -123,6 +123,8 @@ class QsmGuestChannel:
         self._desktop_probe_generation = -1
         self._desktop_enabled = False
         self._agent_revision = 0
+        # (generation, agent revision, platform) of the last PLATFORM answer.
+        self._platform: tuple[int, int, str] | None = None
         self._keep_connection = keep_connected
         self._keeper_wake = threading.Event()
         if keep_connected:
@@ -574,6 +576,29 @@ class QsmGuestChannel:
             except Exception:
                 pass
 
+    def _guest_platform(self) -> str:
+        """``macos`` or ``linux``: the console's Copy and Paste are the guest's own shortcuts.
+
+        An agent that does not know PLATFORM is a Linux one.  The answer
+        holds for the connection and the agent process that gave it.
+        """
+        with self._condition:
+            key = (self._generation, self._agent_revision)
+            if self._platform is not None and self._platform[:2] == key:
+                return self._platform[2]
+        try:
+            response = self._request("PLATFORM", "OK PLATFORM ")
+        except GuestChannelError as error:
+            if str(error) != "guest agent rejected the operation":
+                raise
+            platform = "linux"
+        else:
+            platform = "macos" if response == "OK PLATFORM macos" else "linux"
+        with self._condition:
+            if (self._generation, self._agent_revision) == key:
+                self._platform = (*key, platform)
+        return platform
+
     def dispatch(self, payload: Any) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise GuestChannelError("guest request is invalid")
@@ -586,13 +611,14 @@ class QsmGuestChannel:
             # A Desktop Agent bridge returns its unique generation after the
             # actual Wayland/Klipper selection has accepted it.  Expose that
             # boundary to the browser so it never guesses with a timer before
-            # synthesizing Ctrl+V.
-            return {"bytes": len(data), "applied": response.startswith("OK CLIP_SET ")}
+            # synthesizing the guest's Paste shortcut, which the platform names.
+            return {"bytes": len(data), "applied": response.startswith("OK CLIP_SET "),
+                    "platform": self._guest_platform()}
         if operation == "clipboard_get" and set(payload) == {"op"}:
             response = self._request("CLIP_GET", "CLIP ")
             data = _decode_agent_b64(response[5:], MAX_CLIPBOARD_BYTES, "clipboard")
             return {"text_b64": base64.b64encode(_text(data, "clipboard").encode("utf-8")).decode("ascii")}
         if operation == "status" and set(payload) == {"op"}:
             self._request("PING", "OK PONG")
-            return {"agent": "ready"}
+            return {"agent": "ready", "platform": self._guest_platform()}
         raise GuestChannelError("guest request is invalid")

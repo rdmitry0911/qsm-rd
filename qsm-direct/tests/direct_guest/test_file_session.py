@@ -125,6 +125,8 @@ class LineGuest:
             self.send(b'OK FS_CAPS 1\n' if self.capable else b'ERR UNKNOWN\n')
         elif line == b'PING':
             self.send(b'OK PONG\n')
+        elif line == b'PLATFORM':
+            self.send(b'ERR UNKNOWN_COMMAND\n')  # an agent before PLATFORM, as every peer answers
         elif line.startswith(b'FS '):
             parts = line.split(b' ', 3)
             if parts[2] == b'O' and self.auto_ready:
@@ -167,7 +169,7 @@ class ChannelFileLines(unittest.TestCase):
         self.addCleanup(channel.close)
         self.assertFalse(channel.files_capable())
         # The refusal was consumed as this request's answer, not a later one's.
-        self.assertEqual(channel.dispatch({'op': 'status'}), {'agent': 'ready'})
+        self.assertEqual(channel.dispatch({'op': 'status'}), {'agent': 'ready', 'platform': 'linux'})
         bridge = LineGuest()
         self.addCleanup(bridge.close)
         one_shot = QsmGuestChannel(connector=bridge.connector)
@@ -228,7 +230,7 @@ class ChannelFileLines(unittest.TestCase):
     def test_unknown_session_and_short_lines_are_ignored(self) -> None:
         self.assertTrue(self.channel.files_capable())
         self.guest.send(b'FS nothere D QUJD\nFS x\nFS \n')
-        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready'})
+        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready', 'platform': 'linux'})
 
     def test_clipboard_requests_are_not_interleaved_with_file_frames(self) -> None:
         self.assertTrue(self.channel.files_capable())
@@ -243,12 +245,13 @@ class ChannelFileLines(unittest.TestCase):
         thread.start()
         try:
             for _ in range(50):
-                self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready'})
+                self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready', 'platform': 'linux'})
         finally:
             stop.set()
             thread.join(timeout=5)
         for line in list(self.guest.lines):
-            self.assertTrue(line in (b'PING', b'FS_CAPS', b'FS * C', b'FS ab O rw', b'FS ab D ' + frame), line[:40])
+            self.assertTrue(line in (b'PING', b'PLATFORM', b'FS_CAPS', b'FS * C', b'FS ab O rw', b'FS ab D ' + frame),
+                            line[:40])
 
     def test_a_new_connection_tells_the_agent_once(self) -> None:
         self.assertTrue(self.channel.files_capable())
@@ -276,7 +279,7 @@ class ChannelFileLines(unittest.TestCase):
         filler = threading.Thread(target=lambda: [self.channel.send_file_frame('ab', b'A' * 60000) for _ in range(40)], daemon=True)
         filler.start()
         started = time.monotonic()
-        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready'})
+        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready', 'platform': 'linux'})
         self.assertGreater(time.monotonic() - started, 1.0)
         filler.join(timeout=10)
         self.assertEqual(ended, [])
@@ -634,7 +637,7 @@ class PeerProcessTests(unittest.TestCase):
                 break
             time.sleep(.01)
         self.assertTrue(self.session._closed)
-        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready'})
+        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready', 'platform': 'linux'})
 
 
 class PeerAloneTests(unittest.TestCase):

@@ -29,6 +29,8 @@ class GuestAgent:
         self.metadata_initial = None
         self.ready_before_subscription_ack = False
         self.subscriptions = []
+        self.platform: str | None = None  # None: an agent without PLATFORM
+        self.platform_requests = 0
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._listener.bind(str(path))
         self._listener.listen(1)
@@ -80,6 +82,9 @@ class GuestAgent:
                     fields = raw.decode("ascii").split(" ")
                     if fields == ["PING"]:
                         self._reply("OK PONG")
+                    elif fields == ["PLATFORM"]:
+                        self.platform_requests += 1
+                        self._reply(f"OK PLATFORM {self.platform}" if self.platform else "ERR UNKNOWN_COMMAND")
                     elif fields[0] == 'DESKTOP_SUBSCRIBE':
                         self.subscriptions.append(fields[1])
                         if not self.metadata_supported:
@@ -143,7 +148,7 @@ class DirectGuestChannelTest(unittest.TestCase):
     def test_clipboard_operations(self) -> None:
         copied = "client → guest\nПривет".encode()
         self.assertEqual(self.channel.dispatch({"op": "clipboard_set", "text_b64": self._b64(copied)}),
-                         {"bytes": len(copied), "applied": False})
+                         {"bytes": len(copied), "applied": False, "platform": "linux"})
         self.assertEqual(self.agent.clipboard, copied)
         received = self.channel.dispatch({"op": "clipboard_get"})
         self.assertEqual(base64.b64decode(received["text_b64"]), copied)
@@ -151,7 +156,21 @@ class DirectGuestChannelTest(unittest.TestCase):
         self.agent.clipboard_applied = True
         applied = b"event-driven acknowledgement"
         self.assertEqual(self.channel.dispatch({"op": "clipboard_set", "text_b64": self._b64(applied)}),
-                         {"bytes": len(applied), "applied": True})
+                         {"bytes": len(applied), "applied": True, "platform": "linux"})
+
+    def test_a_macos_agent_names_its_platform_once_per_agent(self) -> None:
+        # The console's Copy and Paste are Command+C and Command+V in macOS
+        # (VM 101 and 104 on A16, 2026-12-22).
+        self.agent.platform = "macos"
+        self.assertEqual(self.channel.dispatch({"op": "status"}), {"agent": "ready", "platform": "macos"})
+        self.assertEqual(self.channel.dispatch({"op": "clipboard_set", "text_b64": self._b64(b"x")}),
+                         {"bytes": 1, "applied": False, "platform": "macos"})
+        self.assertEqual(self.agent.platform_requests, 1)
+
+    def test_an_agent_without_platform_is_a_linux_one_and_keeps_working(self) -> None:
+        self.assertEqual(self.channel.dispatch({"op": "status"}), {"agent": "ready", "platform": "linux"})
+        self.assertEqual(self.agent.platform_requests, 1)
+        self.assertEqual(self.channel.dispatch({"op": "clipboard_get"}), {"text_b64": ""})
 
     def test_guest_clipboard_event_reaches_every_subscriber(self) -> None:
         received: list[str] = []
@@ -188,7 +207,7 @@ class DirectGuestChannelTest(unittest.TestCase):
         received = []
         self.channel.add_desktop_listener(received.append)
         self.wait_for(lambda: self.agent.subscriptions == ['2','1'])
-        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready'})
+        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready', 'platform': 'linux'})
         self.assertEqual(self.channel.dispatch({'op': 'clipboard_get'}), {'text_b64': ''})
         self.assertEqual(received, [])
         self.assertEqual(self.agent.subscriptions, ['2','1'])
@@ -200,7 +219,7 @@ class DirectGuestChannelTest(unittest.TestCase):
         remove = self.channel.add_desktop_listener(received.append)
         self.wait_for(lambda: len(received) == 1)
         self.assertEqual(received[0]['focus'], 'one')
-        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready'})
+        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready', 'platform': 'linux'})
         remove()
         self.wait_for(lambda: self.agent.subscriptions == ['2','1','0'])
 
@@ -254,7 +273,7 @@ class DirectGuestChannelTest(unittest.TestCase):
         self.assertEqual(received[-1]['sequence'], 2)
         self.assertEqual(self.agent.subscriptions, ['2','1','2','1'])
         self.assertEqual(self.channel._generation, generation)
-        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready'})
+        self.assertEqual(self.channel.dispatch({'op': 'status'}), {'agent': 'ready', 'platform': 'linux'})
         self.assertEqual(self.channel.dispatch({'op': 'clipboard_get'}), {'text_b64': ''})
 
     def test_ready_during_subscription_cannot_leave_events_permanently_disabled(self):

@@ -83,6 +83,9 @@ class DesktopWireTest(unittest.TestCase):
     def test_subscription_is_optional_and_notifications_follow_atomic_changes(self):
         first = self.publish()
         self.command('PING'); self.assertEqual(self.line(), 'OK PONG')
+        # The console's Copy and Paste follow the guest's platform.
+        self.command('PLATFORM'); self.assertEqual(self.line(), 'OK PLATFORM linux')
+        self.command('PLATFORM extra'); self.assertEqual(self.line(), 'ERR UNKNOWN_COMMAND')
         self.assertFalse(select.select([self.master], [], [], .05)[0])
         self.command('DESKTOP_SUBSCRIBE 1'); self.assertEqual(self.line(), 'OK DESKTOP_SUBSCRIBE')
         self.assertEqual(self.event(), first)

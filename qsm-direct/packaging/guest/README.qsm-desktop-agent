@@ -99,3 +99,17 @@ The LaunchAgent (`packaging/guest/org.qsm.desktop-agent.plist`) must live in
 LaunchDaemon cannot reach `NSPasteboard`. `RunAtLoad`/`KeepAlive` keep it up
 across logins and console reconnects. Unload with
 `launchctl bootout gui/$(id -u)/org.qsm.desktop-agent`.
+
+The agent answers `PLATFORM` with `OK PLATFORM macos` (the Linux build:
+`linux`; an agent without the command is a Linux one). The console then
+sends the guest's own shortcuts: Command+C for Copy and Command+V for
+Paste, instead of Linux's Ctrl+C and Shift+Insert.
+
+Also verified on macOS 26.6.2 arm64 in a QEMU `virt` VM (A16 node, VM 101,
+2026-12-22): the port appears as `/dev/cu.org.qsm.direct.agent` without a
+driver, and text goes both ways. On such a VM give the serial controller
+its PCI place, for example
+`-device virtio-serial-pci,id=qsm-direct-serial,bus=pcie.0,addr=0x8` on a
+free slot: QEMU creates key=value devices before JSON ones, so an unplaced
+controller can take the slot of a JSON device (there, the GPU's slot 2) and
+the VM does not start.

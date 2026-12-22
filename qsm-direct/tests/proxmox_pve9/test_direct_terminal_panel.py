@@ -20,7 +20,7 @@ from extensions.direct_terminal import qsm_console_input as console_input  # noq
 from extensions.direct_terminal.qsm_direct_encoder_probe import DirectEncoderSelection  # noqa: E402
 from extensions.direct_terminal.qsm_direct_terminal import (  # noqa: E402
     DirectSessionManager, _console_input_conflicts, _console_input_declarations, _managed_display_profile,
-    _panel_display_unit, _plugin_arguments, _qdev_unit_physical_output,
+    _managed_guest_channel_enabled, _panel_display_unit, _plugin_arguments, _qdev_unit_physical_output,
 )
 
 TERMINAL = "extensions.direct_terminal.qsm_direct_terminal"
@@ -108,6 +108,24 @@ class PanelProfileTests(unittest.TestCase):
             kms=" --display-bus unix:path=/run/qsm-pve-direct/104/qemu-display1.bus"))
         self.assertEqual(self.profile(), "external")
         self.assertIsNone(_panel_display_unit(VM104_ARGS, 104, self.units))
+
+    def test_the_guest_channel_controller_may_name_its_pci_place(self) -> None:
+        # VM 101 on A16, 2026-12-22: QEMU creates key=value devices before JSON
+        # ones, so the unplaced controller took slot 2 before the GPU (JSON,
+        # addr 0x2) asked for it, and the VM did not start.
+        def enabled(serial: str) -> bool:
+            args = (f"{VM104_ARGS} -chardev socket,id=qsm-direct-agent,path=/run/qsm-pve-direct/104/qsm-agent.sock,"
+                    f"server=on,wait=off {serial} "
+                    "-device virtserialport,chardev=qsm-direct-agent,name=org.qsm.direct.agent")
+            return _managed_guest_channel_enabled(f"vga: none\nargs: {args}\n", 104, Path("/run/qsm-pve-direct"))
+        self.assertTrue(enabled("-device virtio-serial-pci,id=qsm-direct-serial"))
+        self.assertTrue(enabled("-device virtio-serial-pci,id=qsm-direct-serial,bus=pcie.0,addr=0x8"))
+        self.assertTrue(enabled("-device virtio-serial-pci,id=qsm-direct-serial,bus=pci.1,addr=0x1f"))
+        for foreign in ("-device virtio-serial-pci,id=qsm-direct-serial,addr=0x8",
+                        "-device virtio-serial-pci,id=qsm-direct-serial,bus=pcie.0,addr=8",
+                        "-device virtio-serial-pci,id=qsm-direct-serial,bus=pcie.0,addr=0x8,max_ports=2",
+                        "-device virtio-serial-pci,id=qsm-direct-serial,bus=pcie.0,addr=0x123"):
+            self.assertFalse(enabled(foreign), foreign)
 
     def test_plugin_arguments_keep_a_device_list(self) -> None:
         self.assertEqual(_plugin_arguments("backend=keyboard,dev=/dev/input/event3,/dev/input/event4,grab=1"),
@@ -311,6 +329,34 @@ class PanelTransportTests(unittest.TestCase):
                 manager.close()
                 for peer in peers:
                     peer.close()
+
+    def test_the_guest_channel_gets_its_directory_without_a_bus(self) -> None:
+        # VM 104, 2026-12-22: the clipboard needs QSM's guest channel, whose
+        # serial socket QEMU binds at start in the VM's runtime directory.
+        # A panel VM has no bus, so nothing else makes that directory.
+        channel = (f"-chardev socket,id=qsm-direct-agent,path={self.root}/legacy/104/qsm-agent.sock,server=on,"
+                   "wait=off -device virtio-serial-pci,id=qsm-direct-serial,bus=pcie.0,addr=0x8 "
+                   "-device virtserialport,chardev=qsm-direct-agent,name=org.qsm.direct.agent")
+        config = f"vga: none\nargs: {VM104_ARGS} {channel}\n"
+        self.assertEqual(_managed_display_profile(config, 104, self.root / "legacy", self.units), "panel",
+                         "the channel is no display")
+        # Added to the running VM: PVE keeps it in [PENDING] until the next
+        # start, and QEMU binds the socket at that start.
+        (self.config / "104.conf").write_text(
+            f"vga: none\nargs: {VM104_ARGS}\n\n[PENDING]\nargs: {VM104_ARGS} {channel}\n")
+        with patch(f"{TERMINAL}.ConsoleInputRegistry",
+                   lambda: console_input.ConsoleInputRegistry(create=lambda vmid, kind: os.open(
+                       os.devnull, os.O_WRONLY | os.O_CLOEXEC))), \
+                patch(f"{TERMINAL}.DbusManager.ensure", side_effect=AssertionError("a panel VM has no bus")):
+            manager = DirectSessionManager(
+                runtime_directory=self.root / "runtime", instance_directory=self.root / "policy",
+                vm_runtime_directory=self.root / "legacy", pve_config_directory=self.config,
+                qemu_pid_directory=self.root / "pid", local_node="test", qdev_unit_directory=self.units)
+            try:
+                self.assertEqual((self.root / "legacy/104").stat().st_mode & 0o777, 0o700)
+                self.assertEqual(list((self.root / "legacy/104").iterdir()), [])
+            finally:
+                manager.close()
 
 
 if __name__ == "__main__":

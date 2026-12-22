@@ -25,6 +25,13 @@ that socket (root's, in the device's root-owned runtime directory) and hands
 the connection to the media worker, which captures it like the external
 profile. The device's Display1 has no clipboard and no audio.
 
+The clipboard comes from QSM's guest channel and QSM Desktop Agent in the
+guest (`packaging/guest/README.qsm-desktop-agent`, macOS section): the three
+managed arguments in `args`, with the serial controller on a free PCI slot
+(`-device virtio-serial-pci,id=qsm-direct-serial,bus=pcie.0,addr=0x8`). The
+terminal makes the channel's directory below `/run/qsm-pve-direct` for such a
+VM, as it does for one with a bus, so QEMU can bind the socket at start.
+
 ## A physical screen keeps its mode
 
 A display device with `--kms` drives a real screen, whose mode is the

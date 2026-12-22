@@ -219,8 +219,8 @@ assert.match(source, /return pasteTextIntoGuest\(text\);/,
     'direct browser paste must share one guest clipboard write path');
 assert.match(source, /Insert: 0xd2, Delete: 0xd3, Home: 0xc7/,
     'Display1 extended keys must use QEMU key numbers, not a VNC E0-prefixed scan code');
-assert.match(source, /const sendGuestPasteShortcut = \(\) => sendGuestChord\(\[42\], 0xd2\)/,
-    'universal guest paste must use Shift+Insert so terminals do not receive literal Ctrl+V');
+assert.match(source, /\? sendGuestChord\(\[0xdb\], 47\) : sendGuestChord\(\[42\], 0xd2\)\); \/\/ Shift\+Insert/,
+    'Linux guest paste must use Shift+Insert so terminals do not receive literal Ctrl+V; macOS uses Command+V');
 assert.doesNotMatch(source, /sendGuestShortcut\(47\)/,
     'the clipboard action must not inject Ctrl+V into terminal emulators');
 assert.match(source, /if \(routeHostShortcut\(event\)\) \{ return; \}/,
@@ -281,7 +281,7 @@ assert.doesNotMatch(source, /qsm_guest_file_|filePanel|fileInput|DownloadURL|gue
     'the direct console must not retain browser file-transfer controls or protocol handlers');
 assert.match(source, /new popup\.ClipboardItem/,
     'guest-to-browser copy must reserve clipboard permission during the initiating click or keydown');
-assert.match(source, /sendGuestPasteShortcut\(\);/,
+assert.match(source, /sendGuestPasteShortcut\(guestPlatformValue === 'macos'\);/,
     'browser-to-guest paste must invoke the terminal-safe paste action after the guest clipboard bridge is updated');
 assert.match(source, /result\.applied !== true/,
     'browser-to-guest paste must require the Desktop Agent acknowledgement before input is injected');
@@ -293,7 +293,7 @@ assert.doesNotMatch(source, /guestClipboardPropagationDelayMs/,
     'clipboard synchronization must not use a fixed compositor-delay timer');
 assert.match(source, /video\.addEventListener\('contextmenu',[\s\S]*?event\.preventDefault\(\);[\s\S]*?event\.stopPropagation\(\);/,
     'the Chrome context menu must be suppressed after forwarding one guest right click');
-assert.match(source, /sendGuestCopyShortcut\(shift\);/,
+assert.match(source, /sendGuestCopyShortcut\(shift, macos\);/,
     'Ctrl+C must ask the focused guest application to publish its selection before browser copy resolves');
 assert.match(source, /qsm-direct-settings/,
     'codec and encoder settings must be persisted through a VM-scoped PVE endpoint, not browser storage');

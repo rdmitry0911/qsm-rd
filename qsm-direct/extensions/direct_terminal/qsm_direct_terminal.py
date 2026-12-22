@@ -294,6 +294,19 @@ def _current_section(config: str) -> list[str]:
     return lines
 
 
+def _pending_section(config: str) -> str:
+    """The ``[PENDING]`` changes of a PVE VM config as config text ('' without any)."""
+    lines: list[str] = []
+    inside = False
+    for line in config.splitlines():
+        if line.startswith("["):
+            inside = line.strip() == "[PENDING]"
+            continue
+        if inside:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def _pve_vga_option(config: str) -> dict[str, str] | None:
     """The current ``vga:`` property string of a PVE VM config, parsed.
 
@@ -724,6 +737,11 @@ def _managed_guest_channel_enabled(config: str, vmid: int, vm_runtime_directory:
     Display1 remains usable without guest tools.  A partial or foreign chardev
     is never claimed: clipboard and files simply remain unavailable until the
     VM is saved with the complete managed argument set and restarted.
+
+    The serial controller may name its PCI place (``,bus=B,addr=0xNN``).  An
+    arm64 virt VM needs it: QEMU creates key=value devices before JSON ones,
+    so an unplaced controller takes the slot a JSON device names (VM 101 on
+    A16, 2026-12-22: slot 2, its GPU's, and the VM did not start).
     """
     if not _valid_vmid(vmid):
         return False
@@ -732,11 +750,16 @@ def _managed_guest_channel_enabled(config: str, vmid: int, vm_runtime_directory:
     if args is None or len(args) > 8192 or any(ord(value) < 0x20 or ord(value) == 0x7f for value in args):
         return False
     expected = (
-        f"-chardev socket,id=qsm-direct-agent,path={vm_runtime_directory}/{vmid}/qsm-agent.sock,server=on,wait=off",
-        "-device virtio-serial-pci,id=qsm-direct-serial",
-        "-device virtserialport,chardev=qsm-direct-agent,name=org.qsm.direct.agent",
+        re.escape(f"-chardev socket,id=qsm-direct-agent,path={vm_runtime_directory}/{vmid}/qsm-agent.sock,"
+                  "server=on,wait=off"),
+        re.escape("-device virtio-serial-pci,id=qsm-direct-serial") + GUEST_SERIAL_PLACEMENT,
+        re.escape("-device virtserialport,chardev=qsm-direct-agent,name=org.qsm.direct.agent"),
     )
-    return all(re.search(rf"(?:^|\s){re.escape(argument)}(?=\s|$)", args) for argument in expected)
+    return all(re.search(rf"(?:^|\s){argument}(?=\s|$)", args) for argument in expected)
+
+
+# The guest channel's serial controller may carry its PCI place.
+GUEST_SERIAL_PLACEMENT = r"(?:,bus=[A-Za-z][A-Za-z0-9._-]{0,31},addr=0x[0-9a-f]{1,2})?"
 
 
 # A vhost-user-vga backend that publishes its GPU state (qdev-host's vhost-user-gpu
@@ -1813,9 +1836,14 @@ class DirectSessionManager:
 
     def _start_configured_display_buses(self) -> tuple[int, ...]:
         """Create QEMU buses before the user starts a Display1-configured VM."""
-        # A migrated VM may keep its optional Wayland desktop companion. Its
-        # serial socket needs a directory before QEMU starts, but its display
-        # bus still belongs exclusively to qemu-server.
+        # The QSM guest channel's serial socket needs its directory before
+        # QEMU starts.  A managed display's bus makes that directory below,
+        # but a migrated VM's display bus belongs to qemu-server, and a panel
+        # VM has no bus at all (VM 104 on A16, 2026-12-22: its clipboard
+        # needs the channel, and QEMU cannot bind a socket in a directory
+        # nobody made).  A channel added to a running VM sits in [PENDING]
+        # until its next start, when QEMU binds the socket at once: its
+        # directory is made already.
         try:
             entries = tuple(self._pve_config_directory.iterdir())
         except FileNotFoundError:
@@ -1828,8 +1856,8 @@ class DirectSessionManager:
             if not _valid_vmid(vmid):
                 continue
             config = _read_pve_vm_config(entry)
-            if (config is not None and _shared_display_profile(config) is not None and
-                    _managed_guest_channel_enabled(config, vmid, self._vm_runtime_directory)):
+            if config is not None and any(_managed_guest_channel_enabled(text, vmid, self._vm_runtime_directory)
+                                          for text in (config, _pending_section(config))):
                 _safe_runtime_directory(self._vm_runtime_directory)
                 _safe_runtime_directory(self._vm_runtime_directory / str(vmid))
         profiles = self._configured_vm_profiles()

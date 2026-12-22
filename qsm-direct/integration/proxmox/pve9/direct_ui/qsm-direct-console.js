@@ -3585,7 +3585,15 @@
     const containsArgument = (args, value) => new RegExp(
         `(?:^|\\s)${escapeRegExp(value)}(?=\\s|$)`,
     ).test(args);
-    const managedGuestChannel = (args, vmid) => guestArguments(vmid).every((value) => containsArgument(args, value));
+    // The serial controller may name its PCI place.  An arm64 virt VM needs
+    // it: QEMU creates key=value devices before JSON ones, so an unplaced
+    // controller takes the slot a JSON device names (VM 101 on A16,
+    // 2026-12-22: slot 2, its GPU's, and the VM did not start).
+    const GUEST_SERIAL_PLACEMENT = '(?:,bus=[A-Za-z][A-Za-z0-9._-]{0,31},addr=0x[0-9a-f]{1,2})?';
+    const guestArgumentPatterns = (vmid) => guestArguments(vmid).map((value) => new RegExp(
+        `(?:^|\\s)${escapeRegExp(value)}${value.startsWith('-device virtio-serial-pci,') ? GUEST_SERIAL_PLACEMENT : ''}`
+        + '(?=\\s|$)'));
+    const managedGuestChannel = (args, vmid) => guestArgumentPatterns(vmid).every((pattern) => pattern.test(args));
     // `-device` values in args, with their QEMU options: the key=value form
     // (first bare word is the driver) and the JSON form PVE args also allow.
     const deviceArguments = (args) => [...args.matchAll(/(?:^|\s)(-device\s+(\S+))(?=\s|$)/g)].map((match) => {
@@ -3653,8 +3661,8 @@
     };
     const managedDirectInput = (args) => DIRECT_MACHINE_ARGUMENTS.every((value) => containsArgument(args, value)) &&
         (managedKeyboardArgument(args) !== null || ownKeyboard(args));
-    const removeManagedGuestChannel = (args, vmid) => guestArguments(vmid).reduce((current, value) =>
-        current.replace(new RegExp(`(?:^|\\s)${escapeRegExp(value)}(?=\\s|$)`), ''), args,
+    const removeManagedGuestChannel = (args, vmid) => guestArgumentPatterns(vmid).reduce((current, pattern) =>
+        current.replace(pattern, ''), args,
     ).trim().replace(/\s{2,}/g, ' ');
     const addManagedGuestChannel = (args, vmid) => {
         if (args.includes(DIRECT_AGENT_ID) && !managedGuestChannel(args, vmid)) {
@@ -6598,14 +6606,36 @@
                 send({ op: 'keyboard', key: modifier, down: false, modifiers: 0 });
             }
         };
-        // Ctrl+C, or Ctrl+Shift+C when the user held Shift: terminals copy
-        // with Ctrl+Shift+C and read a plain Ctrl+C as an interrupt.
-        const sendGuestCopyShortcut = (shift = false) => sendGuestChord(shift ? [29, 42] : [29], 46);
-        // Shift+Insert is the standard Linux clipboard paste accelerator in
-        // both graphical editors and terminal emulators.  Ctrl+V is a literal
-        // control character in Konsole/xterm (shown as ^V), so it cannot be
-        // used by a universal remote-desktop Paste action.
-        const sendGuestPasteShortcut = () => sendGuestChord([42], 0xd2); // Shift+Insert
+        // The guest's own Copy.  Linux: Ctrl+C, or Ctrl+Shift+C when the user
+        // held Shift (terminals copy with Ctrl+Shift+C and read a plain Ctrl+C
+        // as an interrupt).  macOS: Command+C, in Terminal too.
+        const sendGuestCopyShortcut = (shift = false, macos = false) => (macos
+            ? sendGuestChord([0xdb], 46) : sendGuestChord(shift ? [29, 42] : [29], 46));
+        // The guest's own Paste.  Linux: Shift+Insert is the standard
+        // clipboard paste accelerator in both graphical editors and terminal
+        // emulators.  Ctrl+V is a literal control character in Konsole/xterm
+        // (shown as ^V), so it cannot be used by a universal remote-desktop
+        // Paste action.  macOS has no such accelerator: Command+V.
+        const sendGuestPasteShortcut = (macos = false) => (macos
+            ? sendGuestChord([0xdb], 47) : sendGuestChord([42], 0xd2)); // Shift+Insert
+        // The guest agent names its platform (QSM Desktop Agent's PLATFORM;
+        // an agent without it is a Linux one).  Asked once per console, as
+        // soon as the agent answers (VM 101 and 104 on A16, 2026-12-22: Ctrl+C
+        // and Shift+Insert neither copy nor paste in macOS).
+        let guestPlatformValue = null;
+        const noteGuestPlatform = (result) => {
+            if (result && (result.platform === 'macos' || result.platform === 'linux')) {
+                guestPlatformValue = result.platform;
+            }
+        };
+        const guestIsMacos = async () => {
+            if (guestPlatformValue === null) {
+                const result = await guestRequest('qsm_guest_status');
+                noteGuestPlatform(result);
+                if (guestPlatformValue === null) { guestPlatformValue = 'linux'; }
+            }
+            return guestPlatformValue === 'macos';
+        };
         const writePendingClipboard = (textPromise) => {
             if (!popup.navigator.clipboard) {
                 return Promise.reject(new Error('browser clipboard access is unavailable'));
@@ -6643,10 +6673,11 @@
             if (!result || result.applied !== true) {
                 throw new Error('guest desktop clipboard bridge is not ready');
             }
+            noteGuestPlatform(result);
             // The result is a concrete acknowledgement from the desktop
             // bridge, not a guessed compositor delay. It is now safe to send
-            // the universal Linux Paste accelerator on the ordered channel.
-            sendGuestPasteShortcut();
+            // the guest's Paste accelerator on the ordered channel.
+            sendGuestPasteShortcut(guestPlatformValue === 'macos');
             status.textContent = gettext('Clipboard pasted into guest');
         };
         const guestClipboardToBrowser = async () => {
@@ -6654,12 +6685,17 @@
             status.textContent = gettext('Guest clipboard copied');
         };
         const guestSelectionToBrowser = async (shift = false) => {
-            // Start the authorized browser write before asking the guest to
-            // Register first, then emit Ctrl+C. The subsequent guest event
+            // Start the authorized browser write in this click or keydown,
+            // before anything is asked of the guest.  Then register for the
+            // next guest clipboard event and emit the guest's Copy: that event
             // carries the selection after the desktop broker has actually
             // published it; no compositor-duration timer is involved.
-            const text = waitForNextGuestClipboard();
-            sendGuestCopyShortcut(shift);
+            const text = (async () => {
+                const macos = await guestIsMacos();
+                const next = waitForNextGuestClipboard();
+                sendGuestCopyShortcut(shift, macos);
+                return next;
+            })();
             await writePendingClipboard(text);
             status.textContent = gettext('Guest selection copied');
         };

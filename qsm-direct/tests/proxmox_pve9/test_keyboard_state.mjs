@@ -31,7 +31,7 @@ const make = new Function('env', `
     const status = {}, gettext = value => value;
     const pasteTextIntoGuest=text=>{actions.push('pasted:'+text);return Promise.resolve();};
     ${section('const inputModifiers =','const sendMouseAction =')}
-    ${section('const sendGuestChord =','// Ctrl+C, or Ctrl+Shift+C')}
+    ${section('const sendGuestChord =',"// The guest's own Copy.")}
     ${keyboard}
     ${section("video.addEventListener('paste'","for (const name of ['keydown', 'keyup']) {\n                video.addEventListener")}
     ${listeners}
@@ -146,7 +146,7 @@ for (const element of ['video', 'kbInput']) {
     assert.deepEqual(edges(h).filter(([key])=>key!==undefined),[[30,true],[30,false]],'Raw always preserves physical holds');
 }
 {
-    const fragment=source.slice(source.indexOf('const sendGuestChord ='),source.indexOf('// Ctrl+C, or Ctrl+Shift+C'));
+    const fragment=source.slice(source.indexOf('const sendGuestChord ='),source.indexOf("// The guest's own Copy."));
     const makeChord=new Function('inputTapsEnabled','send',fragment+'return sendGuestChord;');
     const messages=[];makeChord(true,message=>messages.push(message))([29,42],46);
     assert.deepEqual(messages,[{op:'key_tap',key:46,modifiers:[29,42]}],'clipboard/special chords cross as one action');

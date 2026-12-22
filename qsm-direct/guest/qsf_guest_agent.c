@@ -875,6 +875,17 @@ static void handle_command(struct agent_state *state, char *line) {
     write_line(state->fd, "OK ", "PONG");
     return;
   }
+  /* The console's Copy and Paste are the guest's own shortcuts: Ctrl+C and
+   * Shift+Insert on Linux, Command+C and Command+V on macOS.  An agent that
+   * does not know this command is a Linux one. */
+  if (strcmp(command, "PLATFORM") == 0 && strtok_r(NULL, " ", &save) == NULL) {
+#if defined(__APPLE__)
+    write_line(state->fd, "OK ", "PLATFORM macos");
+#else
+    write_line(state->fd, "OK ", "PLATFORM linux");
+#endif
+    return;
+  }
   if (strcmp(command, "DESKTOP_SUBSCRIBE") == 0) {
     const char *enabled = strtok_r(NULL, " ", &save);
     if (enabled == NULL || (strcmp(enabled, "0") != 0 && strcmp(enabled, "1") != 0 && strcmp(enabled, "2") != 0) ||
