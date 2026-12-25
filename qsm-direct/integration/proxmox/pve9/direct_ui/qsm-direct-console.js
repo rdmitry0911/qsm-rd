@@ -4459,11 +4459,20 @@
         const shortcut = shortcutFromEvent(event);
         return shortcut ? rules.find(rule => rule.shortcut === shortcut) || null : null;
     };
+    // Whether a released lone modifier may end a host shortcut whose main key
+    // the client's OS consumed: the browser sees every modifier of such a
+    // chord but not its key (Command+Tab shows only Command). Only a rule with
+    // exactly these modifiers and a main key can be one. A lone Shift is no
+    // part of Ctrl+Shift+T or Alt+Shift+Tab, whose Ctrl or Alt the browser
+    // would have seen too, so it reaches the guest (a Shift tap switches the
+    // keyboard layout in some guests).
     const isHostShortcutPrefix = (keys, rules) => {
-        const names = keys.map(shortcutModifierName);
-        return names.length > 0 && names.every(Boolean) && rules.some(rule => {
-            const modifiers = rule.shortcut.split('+').filter(name => SHORTCUT_MODIFIERS.includes(name));
-            return rule.action !== 'guest' && names.every(name => modifiers.includes(name));
+        const names = new Set(keys.map(shortcutModifierName));
+        return names.size > 0 && !names.has(null) && !names.has(undefined) && rules.some(rule => {
+            const parts = rule.shortcut.split('+');
+            const modifiers = parts.filter(name => SHORTCUT_MODIFIERS.includes(name));
+            return rule.action !== 'guest' && modifiers.length < parts.length &&
+                modifiers.length === names.size && modifiers.every(name => names.has(name));
         });
     };
     const shortcutGuestChord = (shortcut) => {

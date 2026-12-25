@@ -334,6 +334,21 @@ for(const mode of ['client-repeat','guest-repeat'])for(const [code,key,flag]of [
  h.key('keydown','AltLeft',{key:'Alt',altKey:true});h.key('keyup','AltLeft',{key:'Alt',altKey:false});
  assert.deepEqual(packets(h),[{op:'key_tap',key:56,modifiers:[]}],'unreserved modifiers retain their standalone guest action');
 }
+// A lone Shift is no part of a host chord whose key the OS consumed: Ctrl+Shift+T
+// or Alt+Shift+Tab show their Ctrl or Alt too. It reaches the guest (a Shift tap
+// switches the layout in some guests), while a lone Alt (Alt+Tab) and a lone
+// Meta (Meta+Tab, Meta+Space) stay local with the default rules.
+for(const priority of ['guest','client']){
+ for(const [code,scan] of [['ShiftLeft',42],['ShiftRight',54]]){
+  const h=harness('client-repeat',priority);h.acceptInputPolicy({version:1,lease_ms:200,snapshot_ms:50,key_taps:true});
+  h.key('keydown',code,{key:'Shift',shiftKey:true});h.key('keyup',code,{key:'Shift',shiftKey:false});
+  assert.deepEqual(packets(h),[{op:'key_tap',key:scan,modifiers:[]}],`a lone ${code} tap reaches the guest (${priority} first)`);
+ }
+ const h=harness('client-repeat',priority);h.acceptInputPolicy({version:1,lease_ms:200,snapshot_ms:50,key_taps:true});
+ h.key('keydown','AltLeft',{key:'Alt',altKey:true});h.key('keyup','AltLeft',{key:'Alt',altKey:false});
+ h.key('keydown','MetaLeft',{key:'Meta',metaKey:true});h.key('keyup','MetaLeft',{key:'Meta',metaKey:false});
+ assert.deepEqual(packets(h),[],`a lone Alt or Meta stays local (${priority} first)`);
+}
 // Every subset of two or more logical modifiers follows its exact rule.
 // Exercise all press/release permutations, both sides, remapping, both key
 // modes and both keyboard targets. The first release must complete it now.
