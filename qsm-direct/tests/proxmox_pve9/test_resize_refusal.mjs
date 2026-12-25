@@ -23,7 +23,7 @@ const guestFrameIsDark = () => false;
 const revealToolbar = () => { counters.reveals += 1; };
 const stopDiag = () => {}, startLivenessMonitor = () => {}, hideToolbarSoon = () => {};
 const syncExactGeometry = () => {}, placeGuestCursor = () => {}, reflowView = () => {};
-${part('    const dimensions = (video, fps) => {', '    // kind: ')}
+${part('    const dimensions = (video, fps', '    // kind: ')}
 ${part('let resizeTimer = null;', 'let lastResizeSentAt = 0;')}
 ${part('const updateMediaStatus = () => {', 'const iceConfiguration = async')}
 ${part('const resize = (immediate = false) => {', 'const flushPointer = (reliable = false) => {')}
@@ -42,6 +42,7 @@ const target = () => {
 
 function harness({ box = [1630, 572], guestSize = [1280, 800] } = {}) {
     const clock = { now: 1_000_000 };
+    const settings = { resizeDebounceMs: 400, resizeSettleMs: 1000 };
     let id = 0;
     const timers = new Map();
     const sent = [];
@@ -57,7 +58,7 @@ function harness({ box = [1630, 572], guestSize = [1280, 800] } = {}) {
     };
     const state = make({ video, control, popup, status, guest, clock, counters,
         peer: { connectionState: 'connected' },
-        settings: { resizeDebounceMs: 400, resizeSettleMs: 1000 },
+        settings,
         send: (value) => { sent.push(value); return true; } });
     const tick = (ms) => {
         const end = clock.now + ms;
@@ -83,7 +84,7 @@ function harness({ box = [1630, 572], guestSize = [1280, 800] } = {}) {
             tick(100);
         }
     };
-    return { ...state, clock, sent, guest, video, status, counters, tick, resizes, result, work };
+    return { ...state, clock, sent, guest, video, status, counters, tick, resizes, result, work, settings };
 }
 
 const REFUSED = { result: 'refused', width: 1630, height: 572, error: 'org.qemu.Display1.Error.Invalid',
@@ -204,4 +205,31 @@ const REFUSED = { result: 'refused', width: 1630, height: 572, error: 'org.qemu.
     assert.equal(h.status.textContent, 'Connected');
 }
 
-console.log('resize refusal: 5 scenarios passed');
+{
+    // A Retina screen (HiDPI): the same size at another density is one new
+    // request carrying the density, and later requests keep it; turning it
+    // off is one request without it (the bridge's old wire format).
+    const h = harness({ guestSize: [1630, 572] });
+    h.resize(true);
+    assert.equal(h.resizes().length, 0, 'the guest shows the window size already');
+    h.settings.guestHiDpi = true;
+    h.resize(true);
+    assert.deepEqual(h.resizes(), [{ op: 'resize', width: 1630, height: 572, fps: 60, scale: 227 }]);
+    h.work(10_000);
+    assert.equal(h.resizes().length, 1, 'a density request the guest shows is not repeated');
+    assert.equal(h.status.textContent, '', 'and nothing waits for a new picture size');
+    h.video.box = { width: 1600, height: 572 };
+    h.resize(false);
+    h.tick(1_000);
+    assert.deepEqual(h.resizes().at(-1), { op: 'resize', width: 1600, height: 572, fps: 60, scale: 227 });
+    h.guest.width = 1600;
+    h.video.emit('resize');
+    h.settings.guestHiDpi = false;
+    h.tick(1_000);
+    h.resize(true);
+    assert.deepEqual(h.resizes().at(-1), { op: 'resize', width: 1600, height: 572, fps: 60 });
+    h.work(10_000);
+    assert.equal(h.resizes().length, 3);
+}
+
+console.log('resize refusal: 6 scenarios passed');

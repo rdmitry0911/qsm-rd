@@ -30,6 +30,8 @@ PACKET_IDR = 0x04
 PACKET_AUDIO = 0x08
 PACKET_CONFIG = 0x10
 PACKET_CURSOR = 0x20
+# Whether the guest's picture is black: version 1, state bit 0.
+PACKET_DISPLAY = 0x1000
 CURSOR_HEADER = struct.Struct("!BBQQiiHHHH")
 CURSOR_VISIBLE = 0x01
 CURSOR_HAS_SHAPE = 0x02
@@ -224,6 +226,7 @@ def qualify(worker_binary: Path, fake_qemu_binary: Path, *, encoder: str,
             cursor_shape_records = 0
             cursor_shape_ids: set[int] = set()
             cursor_movement = False
+            display_states: list[bool] = []
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 if fake.poll() is not None:
@@ -259,6 +262,12 @@ def qualify(worker_binary: Path, fake_qemu_binary: Path, *, encoder: str,
                             raise QualificationError("worker sent unexpected guest cursor bytes")
                         cursor_movement = cursor_movement or (sequence >= 2 and
                                                                bool(cursor_flags & CURSOR_VISIBLE) and x > 0 and y > 0)
+                        continue
+                    if flags & PACKET_DISPLAY:
+                        if flags != (PACKET_FIRST | PACKET_END | PACKET_DISPLAY) or len(body) != 2 or \
+                                body[0] != 1 or body[1] & ~1:
+                            raise QualificationError("worker sent a malformed display state record")
+                        display_states.append(bool(body[1] & 1))
                         continue
                     first, last = video_frames.get(frame, (False, False))
                     video_frames[frame] = (first or bool(flags & PACKET_FIRST), last or bool(flags & PACKET_END))
@@ -311,6 +320,9 @@ def qualify(worker_binary: Path, fake_qemu_binary: Path, *, encoder: str,
                 raise QualificationError("worker did not publish its Opus configuration")
             if cursor_shape_records != 1 or cursor_shape_ids != {1} or not cursor_movement:
                 raise QualificationError("worker did not publish an out-of-band Display1 guest cursor")
+            # Sent with the first frame and then only when it changes.
+            if not display_states or any(a == b for a, b in zip(display_states, display_states[1:])):
+                raise QualificationError(f"worker did not publish its display state once per change: {display_states}")
             trace = fake_stdout.decode("utf-8", "replace").strip()
             if not all(marker in trace for marker in (
                     "FAKE_QEMU_RESULT", f"frames={frames}", f"requested={width}x{height}",

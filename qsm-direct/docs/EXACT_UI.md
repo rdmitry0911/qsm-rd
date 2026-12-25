@@ -277,6 +277,15 @@ fences backwards when that fallback takes over. [Audio/video offset](rdp-av-sync
 was measured on the container sound path. Performance and browser/codec qualification
 remain open in the RDP plan; this implementation is not a qualification or rollout claim.
 
+The receiver's encoded-frame worker (`RTCRtpScriptTransform`) can also decode
+the stream itself with WebCodecs, ahead of the browser's playout buffer. That
+decoder runs only while exact UI is selected: with exact UI off the stream is
+decoded once, by the browser, which a TV's software decoder cannot afford
+twice. Selected in the middle of a stream, it asks for a key frame
+(`sendKeyFrameRequest`, where the browser has it) and starts there. Exact UI
+reads decoded pictures, so a browser that shows WebRTC video on its own video
+plane decodes in software while it is on ([TV browsers](TV_BROWSERS.md)).
+
 On an initial offer, the bridge can negotiate a separate SCTP transport for
 input and exact UI while keeping RTP audio/video bundled. It does so only when
 the application section has a nonzero port, unique MID and no `bundle-only`

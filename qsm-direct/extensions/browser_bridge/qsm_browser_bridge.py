@@ -202,6 +202,12 @@ UI_INFO_VERSION = 1
 UI_INFO_RESULTS = {1: "refused", 2: "unsupported", 3: "failed"}
 UI_INFO_NAME = re.compile(r"[A-Za-z0-9_.]{1,255}")
 UI_INFO_REASON = re.compile(r"[\x20-\x7e]{0,240}")
+# Whether the guest's source picture is entirely black (output off): two
+# bytes, version and state.  The consoles' sleep hint, so that no console has
+# to read the decoded picture back.
+PACKET_DISPLAY = 0x00001000
+DISPLAY_STATE_VERSION = 1
+DISPLAY_STATE_DARK = 0x01
 CURSOR_HEADER = struct.Struct("!BBQQiiHHHH")
 CURSOR_VERSION = 1
 CURSOR_VISIBLE = 0x01
@@ -1718,7 +1724,8 @@ class UnixTapIngress:
                  expected_uid: int | None = None,
                  on_cursor: Callable[[GuestCursor], None] | None = None,
                  on_ui: Callable[[bytes], None] | None = None,
-                 on_ui_info: Callable[[dict[str, Any]], None] | None = None) -> None:
+                 on_ui_info: Callable[[dict[str, Any]], None] | None = None,
+                 on_display: Callable[[bool], None] | None = None) -> None:
         self._runtime_directory = runtime_directory
         self._loop = loop
         self._video_track = video_track
@@ -1728,6 +1735,7 @@ class UnixTapIngress:
         self._on_cursor = on_cursor
         self._on_ui = on_ui
         self._on_ui_info = on_ui_info
+        self._on_display = on_display
         self._cursor_shapes: dict[int, GuestCursor] = {}
         self._expected_uid = os.geteuid() if expected_uid is None else expected_uid
         if not isinstance(self._expected_uid, int) or self._expected_uid < 0:
@@ -1891,6 +1899,14 @@ class UnixTapIngress:
         return {"op": "qsm_resize_result", "result": UI_INFO_RESULTS[code],
                 "width": width, "height": height, "error": name, "message": reason}
 
+    @staticmethod
+    def decode_display(flags: int, fragment: int, data: bytes) -> bool:
+        """Whether the worker's display state record says the picture is black."""
+        if (flags != PACKET_DISPLAY | PACKET_FIRST | PACKET_END or fragment != 0 or len(data) != 2 or
+                data[0] != DISPLAY_STATE_VERSION or data[1] & ~DISPLAY_STATE_DARK):
+            raise BridgeError("malformed display state")
+        return bool(data[1] & DISPLAY_STATE_DARK)
+
     def _serve(self, listener: socket.socket, is_audio: bool) -> None:
         assembler = self._audio_assembler if is_audio else self._video_assembler
         track = self._audio_track if is_audio else self._video_track
@@ -1940,6 +1956,11 @@ class UnixTapIngress:
                         result = self.decode_ui_info(packet_flags, fragment, packet[PACKET_HEADER.size:])
                         if self._on_ui_info is not None:
                             self._loop.call_soon_threadsafe(self._on_ui_info, result)
+                        continue
+                    if not is_audio and packet_flags & PACKET_DISPLAY:
+                        dark = self.decode_display(packet_flags, fragment, packet[PACKET_HEADER.size:])
+                        if self._on_display is not None:
+                            self._loop.call_soon_threadsafe(self._on_display, dark)
                         continue
                     if bool(packet_flags & PACKET_AUDIO) != is_audio:
                         raise BridgeError("local media packet arrived on the wrong socket")
@@ -2116,7 +2137,7 @@ class UnixInputEgress:
             value = json.loads(raw)
         except json.JSONDecodeError as error:
             raise BridgeError("invalid browser control message") from error
-        if not isinstance(value, dict) or set(value) - {"op", "x", "y", "width", "height", "sequence", "button", "down", "key", "modifiers", "vertical", "horizontal", "fps", "client_time_ms", "event_delay_ms", "action"}:
+        if not isinstance(value, dict) or set(value) - {"op", "x", "y", "width", "height", "sequence", "button", "down", "key", "modifiers", "vertical", "horizontal", "fps", "scale", "client_time_ms", "event_delay_ms", "action"}:
             raise BridgeError("invalid browser control message")
         op = value.get("op")
         payload: bytes
@@ -2189,17 +2210,20 @@ class UnixInputEgress:
             horizontal = cls._integer(value["horizontal"], -32768, 32767)
             opcode = INPUT_SCROLL
             payload = struct.pack("!hh", vertical, horizontal)
-        elif op == "resize" and set(value) == {"op", "width", "height", "fps"}:
+        elif op == "resize" and set(value) - {"scale"} == {"op", "width", "height", "fps"}:
             width = cls._integer(value["width"], 64, 16384)
             height = cls._integer(value["height"], 64, 16384)
             fps = cls._integer(value["fps"], 10, 240)
+            # The percent of 96 DPI the guest's screen is reported at (its
+            # physical size): the console sends 227 (218 DPI) for a Retina screen.
+            scale = cls._integer(value.get("scale", 100), 100, 400)
             # The direct worker emits H.264 4:2:0, which requires even luma
             # dimensions. Reject here rather than silently changing the
             # visible browser viewport behind the user's back.
             if width % 2 or height % 2:
                 raise BridgeError("invalid browser control message")
             opcode = INPUT_RESIZE
-            payload = struct.pack("!IIH", width, height, fps)
+            payload = struct.pack("!IIH", width, height, fps) + (struct.pack("!H", scale) if scale != 100 else b"")
         else:
             raise BridgeError("invalid browser control message")
         return INPUT_HEADER.pack(INPUT_MAGIC, INPUT_VERSION, opcode, len(payload)) + payload
@@ -2781,11 +2805,16 @@ class SharedMediaIngress:
         # console compares it with its own request.  Nothing is retained: the
         # worker answers every later request again.
         self._ui_info_listeners: set[Callable[[dict[str, Any]], None]] = set()
+        # The display state is sent only when it changes, so the last one is
+        # kept for consoles that join later.
+        self._display_dark: bool | None = None
+        self._display_listeners: set[Callable[[bool], None]] = set()
         self.ui = exact_ui.Source()
         self._ingress = UnixTapIngress(
             runtime_directory, loop, self._video, self._audio, fps=fps,
             expected_uid=expected_producer_uid, on_cursor=self._cursors.put_nowait,
-            on_ui=self.ui.feed, on_ui_info=self._publish_ui_info)
+            on_ui=self.ui.feed, on_ui_info=self._publish_ui_info,
+            on_display=self._publish_display)
         self._started = False
         self._closed = False
 
@@ -2840,6 +2869,21 @@ class SharedMediaIngress:
         for listener in tuple(self._ui_info_listeners):
             listener(result)
 
+    def subscribe_display(self, listener: Callable[[bool], None]) -> None:
+        if self._closed:
+            raise BridgeError("shared browser media source is closed")
+        self._display_listeners.add(listener)
+        if self._display_dark is not None:
+            listener(self._display_dark)
+
+    def unsubscribe_display(self, listener: Callable[[bool], None]) -> None:
+        self._display_listeners.discard(listener)
+
+    def _publish_display(self, dark: bool) -> None:
+        self._display_dark = dark
+        for listener in tuple(self._display_listeners):
+            listener(dark)
+
     def close(self) -> None:
         if self._closed:
             return
@@ -2847,6 +2891,7 @@ class SharedMediaIngress:
         self._ingress.close()
         self._cursors.close()
         self._ui_info_listeners.clear()
+        self._display_listeners.clear()
 
 
 class BrowserWebRtcBridge:
@@ -2901,6 +2946,9 @@ class BrowserWebRtcBridge:
         self._control_channel: object | None = None
         self._cursor_listener = self._receive_cursor
         self._ui_info_listener = self._receive_ui_info
+        # None until the worker's first frame: the console then waits.
+        self._display_dark: bool | None = None
+        self._display_listener = self._receive_display
         self._ui_source = shared_media.ui if shared_media is not None else exact_ui.Source()
         if shared_media is None:
             self.video_track = _PacketTrack("video", maximum_queue=VIDEO_QUEUE_DEPTH)
@@ -2909,10 +2957,12 @@ class BrowserWebRtcBridge:
                                            self.audio_track, fps=fps,
                                            expected_uid=expected_producer_uid,
                                            on_cursor=self._cursor_listener, on_ui=self._ui_source.feed,
-                                           on_ui_info=self._ui_info_listener)
+                                           on_ui_info=self._ui_info_listener,
+                                           on_display=self._display_listener)
         else:
             self.video_track, self.audio_track = shared_media.subscribe(self._cursor_listener)
             shared_media.subscribe_ui_info(self._ui_info_listener)
+            shared_media.subscribe_display(self._display_listener)
             self.ingress = None
         self._owns_input = shared_input is None
         self._pointer_order = PointerSequenceFilter()
@@ -3092,6 +3142,16 @@ class BrowserWebRtcBridge:
         """Relay the display's answer to a size request to this console."""
         if not self._closed:
             self._send_control(dict(result))
+
+    def _display_state(self) -> dict[str, Any]:
+        return {"op": "qsm_display_state", "version": 1, "dark": self._display_dark}
+
+    def _receive_display(self, dark: bool) -> None:
+        """Tell this console whether the guest's picture is black (output off)."""
+        if self._closed or dark is self._display_dark:
+            return
+        self._display_dark = dark
+        self._send_control(self._display_state())
 
     def _display_size_role(self, active: bool) -> None:
         """Tell this Console whether its window sizes the guest display."""
@@ -3287,6 +3347,9 @@ class BrowserWebRtcBridge:
                     # Proves to the signal service which console a file session belongs to.
                     if self._file_token is not None:
                         channel.send(json.dumps({"op": "qsm_files_token", "token": self._file_token}))
+                    # Also when not known yet: the console then knows that the
+                    # state comes from here and never samples the picture.
+                    channel.send(json.dumps(self._display_state()))
                 except Exception:
                     pass
                 if self._input_watchdog is None:
@@ -4108,6 +4171,7 @@ class BrowserWebRtcBridge:
             self._shared_media.unsubscribe(self.video_track, self.audio_track,
                                            self._cursor_listener)
             self._shared_media.unsubscribe_ui_info(self._ui_info_listener)
+            self._shared_media.unsubscribe_display(self._display_listener)
         if self._owns_input:
             self.input.close()
         await self._pc.close()
@@ -4138,6 +4202,7 @@ __all__ = [
     "PACKET_AUDIO",
     "PACKET_CONFIG",
     "PACKET_CURSOR",
+    "PACKET_DISPLAY",
     "PACKET_END",
     "PACKET_FIRST",
     "PACKET_HEADER",

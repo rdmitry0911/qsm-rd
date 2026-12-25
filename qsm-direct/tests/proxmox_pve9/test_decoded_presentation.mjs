@@ -230,8 +230,8 @@ for (const failure of ['api', 'constructor', 'metadata', 'bad-rtp', 'silence', '
     const startAt = source.indexOf('const source = `', source.indexOf('createVideoReceiveFeedback')) + 'const source = `'.length;
     const workerSource = source.slice(startAt, source.indexOf('`;', startAt));
     assert.ok(!workerSource.includes('${'), 'worker source has no interpolation');
-    const run = async ({ noDecoder = false, frames, onDecode = null, show = true }) => {
-        const messages = [], decoders = [];
+    const run = async ({ noDecoder = false, frames, onDecode = null, show = true, decode = true }) => {
+        const messages = [], decoders = [], keyRequests = [];
         class FakeDecoder {
             constructor(init) { this.init = init; this.configs = []; this.chunks = []; this.closed = 0; this.decodeQueueSize = 0; decoders.push(this); }
             configure(config) { this.configs.push(config); }
@@ -246,14 +246,22 @@ for (const failure of ['api', 'constructor', 'metadata', 'bad-rtp', 'silence', '
         vm.runInContext(workerSource, context);
         const self = context.self;
         self.onmessage({ data: show ? 'show' : 'hide' });
+        self.onmessage({ data: decode ? 'decode' : 'nodecode' });
         const outgoing = [], stream = new TransformStream();
         const writable = new WritableStream({ write(frame) { outgoing.push(frame); } });
-        self.onrtctransform({ transformer: { readable: stream.readable, writable } });
+        self.onrtctransform({ transformer: { readable: stream.readable, writable,
+            sendKeyFrameRequest() { keyRequests.push(outgoing.length); return Promise.resolve(); } } });
         const writer = stream.writable.getWriter();
-        for (const f of frames) { await writer.write(f); }
+        // A string is a message from the page between two frames.
+        for (const f of frames) {
+            if (typeof f === 'string') {
+                for (let i = 0; i < 4; ++i) { await new Promise(r => setImmediate(r)); }
+                self.onmessage({ data: f });
+            } else { await writer.write(f); }
+        }
         await writer.close();
         for (let i = 0; i < 8; ++i) { await new Promise(r => setImmediate(r)); }
-        return { messages, decoders, outgoing, self, clock };
+        return { messages, decoders, outgoing, self, clock, keyRequests };
     };
     const key = (rtp, sps) => ({ type: 'key', data: Uint8Array.from([0, 0, 0, 1, 0x67, ...sps, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 9]).buffer, getMetadata: () => ({ rtpTimestamp: rtp }) });
     const delta = rtp => ({ type: 'delta', data: Uint8Array.from([0, 0, 0, 1, 0x41, 7, 7, 7, 7, 7, 7, 7]).buffer, getMetadata: () => ({ rtpTimestamp: rtp }) });
@@ -276,6 +284,25 @@ for (const failure of ['api', 'constructor', 'metadata', 'bad-rtp', 'silence', '
         r.self.onmessage({ data: 'hide' });
         const hidden = { timestamp: 3, closed: 0, close() { this.closed++; } };
         r.decoders[0].init.output(hidden); assert.equal(hidden.closed, 1);
+    }
+    // Without Exact UI the worker decodes nothing: the browser's own decode is
+    // the only one (a TV's software decoder had to do the work twice). Turned
+    // on mid-stream it asks for a key frame and starts there; turned off it
+    // closes the decoder.
+    {
+        const sps = [0x42, 0xe0, 0x1f];
+        const idle = await run({ decode: false, frames: [key(1, sps), delta(2), delta(3)] });
+        assert.equal(idle.outgoing.length, 3, 'media passes unchanged');
+        assert.equal(idle.decoders.length, 0); assert.equal(idle.keyRequests.length, 0);
+        const steps = [key(1, sps), delta(2), 'decode', delta(3), key(4, sps), delta(5), 'nodecode', delta(6), key(7, sps),
+            'decode', 'decode', delta(8)];
+        const r = await run({ decode: false, frames: steps });
+        assert.deepEqual(r.outgoing, steps.filter(f => typeof f !== 'string'));
+        assert.deepEqual(r.keyRequests, [2, 7], 'one key frame request per start, only while not keyed');
+        assert.equal(r.decoders.length, 1);
+        assert.deepEqual(r.decoders[0].chunks.map(c => c.timestamp), [4, 5], 'decoding starts at a key frame');
+        assert.equal(r.decoders[0].closed, 1, 'turning off closes the decoder');
+        assert.equal(directFailed(r), 0);
     }
     // HEVC starts the same direct path. Its profile fields are read past emulation
     // prevention, and only a changed SPS reconfigures.

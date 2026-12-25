@@ -42,6 +42,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 }
@@ -112,6 +113,12 @@ constexpr std::uint32_t packet_refresh = 0x00000400U;
 // The display's error reply to a browser size request (qmdp::UiInfoError),
 // one bounded record that the bridge relays to the browser consoles.
 constexpr std::uint32_t packet_ui_info = 0x00000800U;
+// Whether the guest's picture is entirely black (output off, DPMS), from the
+// source frames: the browser consoles show their sleep hint from it and never
+// read the decoded picture back.  Sent when it changes; the bridge keeps it.
+constexpr std::uint32_t packet_display = 0x00001000U;
+constexpr std::uint8_t display_state_version = 1U;
+constexpr std::uint8_t display_state_dark = 0x01U;
 constexpr std::uint32_t input_magic = 0x51534d49U; // QSMI
 constexpr std::uint8_t input_version = 1U;
 constexpr std::uint8_t input_mouse_position = 1U;
@@ -566,6 +573,12 @@ public:
         return send(video_, ui_info_number_.fetch_add(1U) + 1U, packet_ui_info, payload);
     }
 
+    bool send_display_state(bool dark) noexcept {
+        const std::array<std::uint8_t, 2U> payload {display_state_version,
+                                                    static_cast<std::uint8_t>(dark ? display_state_dark : 0U)};
+        return send(video_, display_number_.fetch_add(1U) + 1U, packet_display, payload);
+    }
+
     void send_audio(std::span<const std::uint8_t> data) noexcept {
         send(audio_, ++audio_number_, packet_audio, data);
     }
@@ -731,6 +744,7 @@ private:
     std::atomic<std::uint32_t> cursor_number_ {};
     std::atomic<std::uint32_t> ui_number_ {};
     std::atomic<std::uint32_t> ui_info_number_ {};
+    std::atomic<std::uint32_t> display_number_ {};
     std::uint64_t video_access_units_ {};
     std::uint64_t video_records_ {};
     std::uint64_t video_send_failures_ {};
@@ -783,7 +797,8 @@ public:
         : width_(width), height_(height), fps_(fps), encoder_(encoder),
           vaapi_(std::string_view(encoder).ends_with("_vaapi")),
           qsv_(std::string_view(encoder).ends_with("_qsv")),
-          v4l2_(std::string_view(encoder).ends_with("_v4l2m2m")), cropped_(cropped) {
+          v4l2_(std::string_view(encoder).ends_with("_v4l2m2m")),
+          rgb_input_(std::string_view(encoder).ends_with("_nvenc")), cropped_(cropped) {
         if (v4l2_) {
             // A V4L2 memory-to-memory encoder (Qualcomm Iris) may emit its
             // parameter sets once; a joining console needs them at each IDR.
@@ -841,31 +856,21 @@ public:
                 if (frame_ == nullptr || packet_ == nullptr) {
                     throw WorkerError("cannot allocate in-process video frame/packet");
                 }
-                frame_->format = software_format;
-                frame_->width = static_cast<int>(width);
-                frame_->height = static_cast<int>(height);
-                frame_->color_range = AVCOL_RANGE_MPEG;
-                frame_->colorspace = AVCOL_SPC_SMPTE170M;
-                frame_->color_primaries = AVCOL_PRI_BT709;
-                frame_->color_trc = AVCOL_TRC_IEC61966_2_1;
-                const int allocated = av_frame_get_buffer(frame_, 32);
-                if (allocated < 0) {
-                    throw WorkerError("cannot allocate video pixels: " + error_string(allocated));
+                // NVENC takes the BGRA picture itself (rgb_input_): frame_
+                // only refers to the caller's pixels, see encode().
+                if (!rgb_input_) {
+                    frame_->format = software_format;
+                    frame_->width = static_cast<int>(width);
+                    frame_->height = static_cast<int>(height);
+                    tag_colours(frame_);
+                    const int allocated = av_frame_get_buffer(frame_, 32);
+                    if (allocated < 0) {
+                        throw WorkerError("cannot allocate video pixels: " + error_string(allocated));
+                    }
                 }
             }
-            scale_ = sws_getContext(static_cast<int>(width), static_cast<int>(height), AV_PIX_FMT_BGRA,
-                                   static_cast<int>(width), static_cast<int>(height), software_format,
-                                   SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-            if (scale_ == nullptr) {
-                throw WorkerError("cannot initialise BGRA to video conversion");
-            }
-            // Keep the existing BT.601 YUV matrix, but make its range and
-            // sRGB desktop transfer/primaries explicit. Untagged HD video
-            // can be displayed differently from the exact sRGB canvas.
-            const auto *coefficients = sws_getCoefficients(SWS_CS_ITU601);
-            if (sws_setColorspaceDetails(scale_, coefficients, 1, coefficients, 0,
-                                        0, 1 << 16, 1 << 16) < 0) {
-                throw WorkerError("cannot configure desktop video colour conversion");
+            if (!rgb_input_) {
+                open_conversion(software_format);
             }
         } catch (...) {
             release();
@@ -918,23 +923,36 @@ public:
         }
     }
 
+    // keep: the buffer behind bgra, when the caller has one. The same buffer
+    // again (a repeat at the media tick) is not converted again.
     [[nodiscard]] std::vector<Packet> encode(std::span<const std::uint8_t> bgra,
                                             bool force_idr, std::uint64_t capture, const VideoRegion& region,
-                                              std::uint64_t refresh_token, std::uint32_t codec_bitrate) {
+                                              std::uint64_t refresh_token, std::uint32_t codec_bitrate,
+                                              const std::shared_ptr<const std::vector<std::uint8_t>> &keep = {}) {
         if (bgra.size() != static_cast<std::size_t>(width_) * height_ * 4U) {
             throw WorkerError("in-process video input frame has an invalid size");
         }
         if (v4l2_) {
             return encode_v4l2(bgra, force_idr, CapturedVideo {capture, region, refresh_token, codec_bitrate});
         }
-        const int writable = av_frame_make_writable(frame_);
-        if (writable < 0) {
-            throw WorkerError("cannot reuse video frame: " + error_string(writable));
+        if (rgb_input_) {
+            // NVENC converts to 4:2:0 on the GPU, with the BT.601 limited-range
+            // matrix the stream is tagged with (FFmpeg's VUI for packed RGB),
+            // the matrix of the CPU path: no CPU conversion and no YUV copy.
+            refer_rgb(bgra, keep);
+        } else {
+            // Making a frame the encoder still holds writable copies its pixels,
+            // so a repeat of the picture converted last keeps them as they are.
+            const int writable = av_frame_make_writable(frame_);
+            if (writable < 0) {
+                throw WorkerError("cannot reuse video frame: " + error_string(writable));
+            }
+            if (!keep || keep != converted_) {
+                converted_.reset();
+                convert(bgra);
+                converted_ = keep;
+            }
         }
-        const std::array<const std::uint8_t *, 4U> source {bgra.data(), nullptr, nullptr, nullptr};
-        const std::array<int, 4U> stride {static_cast<int>(width_) * 4, 0, 0, 0};
-        (void) sws_scale(scale_, source.data(), stride.data(), 0, static_cast<int>(height_),
-                         frame_->data, frame_->linesize);
         frame_->pts = next_pts_++;
         capture_times_[frame_->pts] = CapturedVideo {capture, region, refresh_token, codec_bitrate};
         frame_->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -1010,7 +1028,8 @@ private:
         }
         context_->width = static_cast<int>(width_);
         context_->height = static_cast<int>(height_);
-        context_->pix_fmt = vaapi_ ? AV_PIX_FMT_VAAPI : qsv_ || v4l2_ ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        context_->pix_fmt = vaapi_ ? AV_PIX_FMT_VAAPI : qsv_ || v4l2_ ? AV_PIX_FMT_NV12 :
+            rgb_input_ ? AV_PIX_FMT_BGRA : AV_PIX_FMT_YUV420P;
         context_->color_range = AVCOL_RANGE_MPEG;
         context_->colorspace = AVCOL_SPC_SMPTE170M;
         context_->color_primaries = AVCOL_PRI_BT709;
@@ -1142,10 +1161,129 @@ private:
         }
     }
 
+    // BGRA to the encoder's YUV, for the encoders that take YUV only.
+    void open_conversion(AVPixelFormat software_format) {
+        // One thread converted a 3840x2160 picture in 20 ms on Vilnius'
+        // Threadripper: the 4K stream stopped at 36 FPS. Slices on several
+        // threads give the same bytes (2.8 ms with 8). The V4L2 path writes
+        // into the driver's buffers and keeps the single-thread call.
+        const auto width = static_cast<std::int64_t>(width_), height = static_cast<std::int64_t>(height_);
+        scale_threads_ = v4l2_ ? 1 : conversion_threads();
+        scale_ = sws_alloc_context();
+        if (scale_ == nullptr) {
+            throw WorkerError("cannot initialise BGRA to video conversion");
+        }
+        const std::array<std::pair<const char *, std::int64_t>, 8U> options {{
+            {"srcw", width}, {"srch", height}, {"src_format", AV_PIX_FMT_BGRA},
+            {"dstw", width}, {"dsth", height}, {"dst_format", software_format},
+            {"sws_flags", SWS_FAST_BILINEAR}, {"threads", scale_threads_}}};
+        for (const auto &[name, value] : options) {
+            if (av_opt_set_int(scale_, name, value, 0) < 0) {
+                throw WorkerError(std::string("cannot set BGRA conversion option ") + name);
+            }
+        }
+        if (sws_init_context(scale_, nullptr, nullptr) < 0) {
+            throw WorkerError("cannot initialise BGRA to video conversion");
+        }
+        if (scale_threads_ > 1) {
+            source_ = av_frame_alloc();
+            if (source_ == nullptr) {
+                throw WorkerError("cannot allocate the conversion source frame");
+            }
+        }
+        // Keep the existing BT.601 YUV matrix, but make its range and
+        // sRGB desktop transfer/primaries explicit. Untagged HD video
+        // can be displayed differently from the exact sRGB canvas.
+        const auto *coefficients = sws_getCoefficients(SWS_CS_ITU601);
+        if (sws_setColorspaceDetails(scale_, coefficients, 1, coefficients, 0,
+                                    0, 1 << 16, 1 << 16) < 0) {
+            throw WorkerError("cannot configure desktop video colour conversion");
+        }
+    }
+
+    static void tag_colours(AVFrame *frame) noexcept {
+        frame->color_range = AVCOL_RANGE_MPEG;
+        frame->colorspace = AVCOL_SPC_SMPTE170M;
+        frame->color_primaries = AVCOL_PRI_BT709;
+        frame->color_trc = AVCOL_TRC_IEC61966_2_1;
+    }
+
+    // NVENC's input: frame_ refers to the BGRA pixels of keep (kept alive
+    // until the encoder has copied them to its input surface) or, without
+    // one, to a copy.
+    void refer_rgb(std::span<const std::uint8_t> bgra, const std::shared_ptr<const std::vector<std::uint8_t>> &keep) {
+        av_frame_unref(frame_);
+        frame_->format = AV_PIX_FMT_BGRA;
+        frame_->width = static_cast<int>(width_);
+        frame_->height = static_cast<int>(height_);
+        tag_colours(frame_);
+        if (!keep || keep->data() != bgra.data() || keep->size() != bgra.size()) {
+            const int allocated = av_frame_get_buffer(frame_, 32);
+            if (allocated < 0) {
+                throw WorkerError("cannot allocate video pixels: " + error_string(allocated));
+            }
+            av_image_copy_plane(frame_->data[0], frame_->linesize[0], bgra.data(), static_cast<int>(width_) * 4,
+                                static_cast<int>(width_) * 4, static_cast<int>(height_));
+            return;
+        }
+        auto *owner = new std::shared_ptr<const std::vector<std::uint8_t>>(keep);
+        auto *pixels = const_cast<std::uint8_t *>(bgra.data());
+        frame_->buf[0] = av_buffer_create(pixels, bgra.size(), [](void *opaque, std::uint8_t *) {
+            delete static_cast<std::shared_ptr<const std::vector<std::uint8_t>> *>(opaque);
+        }, owner, AV_BUFFER_FLAG_READONLY);
+        if (frame_->buf[0] == nullptr) {
+            delete owner;
+            throw WorkerError("cannot reference the video picture");
+        }
+        frame_->data[0] = pixels;
+        frame_->linesize[0] = static_cast<int>(width_) * 4;
+    }
+
+    // Private diagnostic override (QSM_DIRECT_SWS_THREADS=1..16); otherwise
+    // half the cores, at most 8.
+    static int conversion_threads() noexcept {
+        if (const char *value = std::getenv("QSM_DIRECT_SWS_THREADS"); value && *value) {
+            const int parsed = std::atoi(value);
+            if (parsed >= 1 && parsed <= 16) { return parsed; }
+        }
+        return static_cast<int>(std::clamp(std::thread::hardware_concurrency() / 2U, 1U, 8U));
+    }
+
+    // BGRA to the encoder's software frame, on scale_threads_ slices.
+    void convert(std::span<const std::uint8_t> bgra) {
+        if (scale_threads_ <= 1) {
+            const std::array<const std::uint8_t *, 4U> source {bgra.data(), nullptr, nullptr, nullptr};
+            const std::array<int, 4U> stride {static_cast<int>(width_) * 4, 0, 0, 0};
+            (void) sws_scale(scale_, source.data(), stride.data(), 0, static_cast<int>(height_),
+                             frame_->data, frame_->linesize);
+            return;
+        }
+        // The frame API copies a source it cannot reference: give it a
+        // reference to the caller's pixels that frees nothing.
+        auto *pixels = const_cast<std::uint8_t *>(bgra.data());
+        source_->buf[0] = av_buffer_create(pixels, bgra.size(), [](void *, std::uint8_t *) {}, nullptr,
+                                           AV_BUFFER_FLAG_READONLY);
+        if (source_->buf[0] == nullptr) {
+            throw WorkerError("cannot reference the conversion source");
+        }
+        source_->data[0] = pixels;
+        source_->linesize[0] = static_cast<int>(width_) * 4;
+        source_->format = AV_PIX_FMT_BGRA;
+        source_->width = static_cast<int>(width_);
+        source_->height = static_cast<int>(height_);
+        const int scaled = sws_scale_frame(scale_, frame_, source_);
+        av_frame_unref(source_);
+        if (scaled < 0) {
+            throw WorkerError("cannot convert BGRA video: " + error_string(scaled));
+        }
+    }
+
     void release() noexcept {
         v4l2_encoder_.reset();
+        converted_.reset();
         if (packet_ != nullptr) { av_packet_free(&packet_); }
         if (frame_ != nullptr) { av_frame_free(&frame_); }
+        if (source_ != nullptr) { av_frame_free(&source_); }
         if (upload_ != nullptr) { av_frame_free(&upload_); }
         if (context_ != nullptr) { avcodec_free_context(&context_); }
         av_buffer_unref(&frames_);
@@ -1161,16 +1299,19 @@ private:
 
     std::uint32_t width_, height_, fps_;
     std::string encoder_;
-    bool vaapi_, qsv_, v4l2_, cropped_;
+    bool vaapi_, qsv_, v4l2_, rgb_input_, cropped_;
     std::optional<qmdp::ParameterSetRepeater> repeater_;
     std::unique_ptr<qmdp::V4l2M2mEncoder> v4l2_encoder_;
     std::uint32_t bitrate_kbps_ {};
     const AVCodec *codec_ {};
     AVCodecContext *context_ {};
-    AVFrame *frame_ {}, *upload_ {};
+    AVFrame *frame_ {}, *upload_ {}, *source_ {};
     AVPacket *packet_ {};
     AVBufferRef *device_ {}, *frames_ {};
     SwsContext *scale_ {};
+    int scale_threads_ {1};
+    // The picture frame_ holds converted (see encode).
+    std::shared_ptr<const std::vector<std::uint8_t>> converted_;
     std::int64_t next_pts_ {};
     std::map<std::int64_t, CapturedVideo> capture_times_;
     std::vector<Packet> pending_packets_;
@@ -1768,7 +1909,7 @@ private:
                         encoder_bitrate_kbps_ = codec_bitrate;
                         force_idr = true;
                     }
-                    for (auto &packet : libav_encoder_->encode(*bgra, force_idr, capture, region, refresh_token, codec_bitrate)) {
+                    for (auto &packet : libav_encoder_->encode(*bgra, force_idr, capture, region, refresh_token, codec_bitrate, bgra)) {
                         publish_video(packet.keyframe, packet.bytes, packet.capture, packet.region, packet.refresh_token, packet.codec_bitrate);
                     }
                 } else {
@@ -1852,6 +1993,7 @@ private:
         std::uint64_t luma_sum = 0U;
         std::uint8_t luma_min = 255U;
         std::uint8_t luma_max = 0U;
+        std::uint8_t channel_max = 0U;
         for (std::size_t pixel = 0U; pixel < pixels; pixel += stride) {
             const auto offset = pixel * 4U;
             // qmdp::to_bgra deliberately normalises the captured surface to
@@ -1865,17 +2007,28 @@ private:
             luma_sum += luma;
             luma_min = std::min(luma_min, luma);
             luma_max = std::max(luma_max, luma);
+            channel_max = std::max({channel_max, bgra[offset], bgra[offset + 1U], bgra[offset + 2U]});
             if (luma > 10U) {
                 ++non_black;
             }
         }
-        std::lock_guard lock(stats_mutex_);
-        ++video_stats_.submitted_frames;
-        video_stats_.sampled_pixels += samples;
-        video_stats_.non_black_pixels += non_black;
-        video_stats_.luma_sum += luma_sum;
-        video_stats_.luma_min = std::min(video_stats_.luma_min, luma_min);
-        video_stats_.luma_max = std::max(video_stats_.luma_max, luma_max);
+        {
+            std::lock_guard lock(stats_mutex_);
+            ++video_stats_.submitted_frames;
+            video_stats_.sampled_pixels += samples;
+            video_stats_.non_black_pixels += non_black;
+            video_stats_.luma_sum += luma_sum;
+            video_stats_.luma_min = std::min(video_stats_.luma_min, luma_min);
+            video_stats_.luma_max = std::max(video_stats_.luma_max, luma_max);
+        }
+        // Output off is exact black: every channel of every sample at most 8,
+        // the consoles' former test on the decoded picture.  A dark scene
+        // keeps some light.  A state the socket did not take is sent again
+        // with the next frame.
+        const int dark = channel_max <= 8U ? 1 : 0;
+        if (dark != display_state_sent_.load() && sink_.send_display_state(dark != 0)) {
+            display_state_sent_.store(dark);
+        }
     }
 
     void open_video_process(std::uint32_t width, std::uint32_t height, std::uint32_t bitrate_kbps, bool cropped) {
@@ -2270,6 +2423,8 @@ private:
     std::uint32_t height_ {};
     mutable std::mutex stats_mutex_;
     VideoStats video_stats_;
+    // -1 before the first frame, then the last display state the bridge took.
+    std::atomic<int> display_state_sent_ {-1};
     std::mutex cursor_mutex_;
     std::function<void(const qmdp::CursorState &)> cursor_observer_;
     std::optional<qmdp::CursorState> last_cursor_state_;
@@ -2363,8 +2518,9 @@ private:
         last_x_ = x; last_y_ = y;
     }
 
-    void set_size(std::uint32_t width, std::uint32_t height, std::uint32_t fps) {
-        if (width < 64U || height < 64U || width > 16'384U || height > 16'384U || fps < 10U || fps > 240U) {
+    void set_size(std::uint32_t width, std::uint32_t height, std::uint32_t fps, std::uint16_t scale_percent = 100U) {
+        if (width < 64U || height < 64U || width > 16'384U || height > 16'384U || fps < 10U || fps > 240U ||
+            scale_percent < 100U || scale_percent > 400U) {
             return;
         }
         if (fixed_display_) {
@@ -2379,7 +2535,7 @@ private:
         const bool was_supported = ui_info_.supported();
         const auto refusal = ui_info_.request([&] {
             session_.set_ui_info({.request_id = ++resize_id_, .width = width, .height = height,
-                                  .refresh_millihz = fps * 1000U, .remote_scale_percent = 100U});
+                                  .refresh_millihz = fps * 1000U, .remote_scale_percent = scale_percent});
         });
         if (refusal) {
             // The display answered this size with an error reply.  It is the
@@ -2545,8 +2701,11 @@ private:
                 const auto button = static_cast<std::uint8_t>(horizontal > 0 ? 8U : 7U);
                 session_.button(button, true); session_.button(button, false);
             }
-        } else if (op == input_resize && payload.size() == 10U) {
-            set_size(read_u32(payload, 0U), read_u32(payload, 4U), read_u16(payload, 8U));
+        } else if (op == input_resize && (payload.size() == 10U || payload.size() == 12U)) {
+            // An optional u16 asks for a denser screen: the percent of 96 DPI
+            // that its physical size is reported at (HiDPI; 227 = 218 DPI, Retina).
+            set_size(read_u32(payload, 0U), read_u32(payload, 4U), read_u16(payload, 8U),
+                     payload.size() == 12U ? read_u16(payload, 10U) : 100U);
         } else if (op == input_keyframe_request && payload.empty()) {
             // The browser decoder lost H.264 reference data. The following
             // media tick publishes an independently decodable IDR instead of

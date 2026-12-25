@@ -117,9 +117,9 @@ assert.match(source, /const action = document\.exitFullscreen\(\);/,
     'Escape in full screen must explicitly request the native popup exit');
 assert.match(source, /Guest display kept its own size\. If the guest is asleep or locked, move the mouse or press a key here\./,
     'a missed guest resize must be visible and name the wake action rather than silently leaving a letterboxed console');
-assert.match(source, /if \(guestAsleepHint \|\| guestFrameIsDark\(\) === null\) \{ return; \}\s*const now = Date\.now\(\);[\s\S]{0,400}?revertResize\(size, value\.fps\);[\s\S]{0,120}?status\.textContent = gettext\('Guest display kept its own size\./,
+assert.match(source, /if \(guestAsleepHint \|\| video\.readyState < HTMLMediaElement\.HAVE_CURRENT_DATA \|\|\s*!remoteVideoWidth\(\) \|\| !remoteVideoHeight\(\)\) \{ return; \}\s*const now = Date\.now\(\);[\s\S]{0,400}?revertResize\(size, value\.fps\);[\s\S]{0,120}?status\.textContent = gettext\('Guest display kept its own size\./,
     'an unapplied size request is given back or explained, deferring to the sleep hint or to a missing picture');
-assert.match(source, /const revertResize = \(size, fps\) => \{[\s\S]*?if \(!send\(\{ op: 'resize', width, height, fps \}\)\) \{ return; \}[\s\S]*?refusedResizeSize = size;/,
+assert.match(source, /const revertResize = \(size, fps\) => \{[\s\S]*?if \(!send\(\{ op: 'resize', width, height, fps, \.\.\.\(lastResizeScale !== 100 \? \{ scale: lastResizeScale \} : \{\}\) \}\)\) \{ return; \}[\s\S]*?refusedResizeSize = size;/,
     'RESIZE-REVERT-1: the shown size is asked for once and the unshown window size counts as refused');
 // UIINFO-CADENCE-1 (test_resize_reference.mjs): the reference UI never re-sends
 // a size request on a timer or on input; the display keeps it for a waking guest.
@@ -157,6 +157,15 @@ assert.match(source, /const GUEST_SLEEP_HINT_MS = 4000;/,
     'the sleep hint must wait long enough to exclude a mode-switch black frame');
 assert.match(source, /livenessContext\.drawImage\(videoRegions\.width \? videoCanvas : video, 0, 0, 32, 18\);/,
     'sleep detection must sample the composed desktop instead of a cropped video region');
+// A TV browser that shows WebRTC on its video plane (LG webOS Chromium patch
+// 0108) decodes in software for good once a page reads a picture: the sleep
+// hint comes from the worker, and only an older bridge has the picture read.
+assert.match(source, /const dark = displayStateKnown \? displayDark :\s*Date\.now\(\) - livenessStartedAt >= DISPLAY_STATE_GRACE_MS \? guestFrameIsDark\(\) : null;/,
+    'the sleep monitor must use the bridge\'s display state and read pixels only without one');
+assert.equal(source.match(/guestFrameIsDark\(\)/g).length, 1,
+    'nothing else may read the decoded picture back for the sleep hint');
+assert.match(source, /\} else if \(message\.op === 'qsm_display_state'\) \{\s*acceptDisplayState\(message\);/,
+    'the console must accept the bridge\'s display state');
 assert.match(source, /pixels\[index\] > 8 \|\| pixels\[index \+ 1\] > 8 \|\| pixels\[index \+ 2\] > 8/,
     'only exact DPMS black may count as a sleeping guest; a dark movie scene must not');
 assert.match(source, /if \(livenessTimer !== null\) \{ popup\.clearInterval\(livenessTimer\); \}/,
@@ -269,9 +278,10 @@ assert.match(source, /settings\.resizeSettleMs/,
     'different guest modes must use the configurable settle interval');
 assert.match(source, /lastResizeSentAt \+ settings\.resizeSettleMs - Date\.now\(\)/,
     'a final viewport request must wait for an in-flight guest mode transition');
-assert.match(source, /if \(video\.width !== value\.width\) \{ video\.width = value\.width; \}/,
+// The window's own box, not the guest size asked for (Guest display size).
+assert.match(source, /const box = dimensions\(video, sessionFps\);\s*if \(video\.width !== box\.width\) \{ video\.width = box\.width; \}/,
     'a native popup resize must update the accelerated video layer presentation width');
-assert.match(source, /if \(video\.height !== value\.height\) \{ video\.height = value\.height; \}/,
+assert.match(source, /if \(video\.height !== box\.height\) \{ video\.height = box\.height; \}/,
     'a native popup resize must update the accelerated video layer presentation height');
 assert.match(source, /A VM has one Display1 scanout, while several PVE Console\n\s*\/\/ windows may observe it\./,
     'a decoded resize from another Console must not be treated as this popup being resized');

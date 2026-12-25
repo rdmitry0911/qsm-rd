@@ -1,6 +1,6 @@
 # Installing QSM Direct on Proxmox VE 9
 
-Install `qsm-pve-direct` only on the PVE node. An operator needs only a modern browser with WebRTC H.264/Opus support. No client application is installed, and nothing is patched inside pveproxy or pvedaemon.
+Install `qsm-pve-direct` only on the PVE node. An operator needs only a modern browser with WebRTC H.264/Opus support. No client application is installed, and nothing is patched inside pveproxy or pvedaemon. For a browser on a TV, see [TV browsers](TV_BROWSERS.md).
 
 ```bash
 apt install ./qsm-pve-direct_*.deb

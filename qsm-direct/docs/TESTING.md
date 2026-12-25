@@ -52,7 +52,11 @@ A desktop guest that turned its output off (idle DPMS) or locked its session
 keeps QEMU emitting its last or a black scanout and ignores a requested
 display mode until it wakes. The Console must explain that state and recover
 on ordinary input rather than dead-end on "did not acknowledge this window
-size". The static overlay test asserts the wake hint, the sleep detector, the
+size". The worker tells the consoles whether the guest's source picture is
+entirely black (every channel at most 8; `qsm_display_state`), so a console does
+not read its decoded picture back; only a bridge older than the page has the
+picture sampled (`test_display_state.mjs`). The static overlay test asserts the
+wake hint, the sleep detector, the
 bounded fast retry and the once-per-input re-issue of a stalled size request;
 the behaviour itself is verified on a real guest with the probe below, which
 records the console's own status line and the decoded picture over time:

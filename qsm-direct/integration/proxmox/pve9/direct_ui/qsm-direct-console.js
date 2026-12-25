@@ -65,6 +65,25 @@
         resizeDebounceMs: { defaultValue: 400, minimum: 100, maximum: 3000 },
         resizeSettleMs: { defaultValue: 1000, minimum: 250, maximum: 5000 },
     });
+    // The guest display size a Console asks for.  'window' is the console's
+    // size in CSS pixels, as before; a browser zoom or a TV browser's device
+    // scale factor (LG webOS Chromium: 1.5, a 1280x720 page on a 1920x1080
+    // plane) makes it smaller than the screen area.  'pixels' is that size in
+    // the screen's device pixels; a fixed size is the same in any window.
+    // The picture is scaled into the window either way.
+    const GUEST_SIZES = Object.freeze(['window', 'pixels', '1280x720', '1920x1080', '2560x1440', '3840x2160']);
+    // How the guest's cursor shape is shown over the video with a mouse:
+    // 'picture' sets it as the browser's CSS cursor, 'drawn' hides the browser
+    // pointer and draws the shape as a page element at the pointer, 'local'
+    // keeps the browser's own pointer, and 'auto' is 'picture' until this
+    // browser has closed with one (see cursorPictureTrial), then 'drawn'.
+    const GUEST_CURSOR_MODES = Object.freeze(['auto', 'picture', 'drawn', 'local']);
+    const CURSOR_PICTURE_STORAGE_KEY = 'qsm-direct-cursor-picture-v1';
+    // Guest cursor shapes up to the bridge's MAX_CURSOR_EDGE (VM 104's macOS
+    // arrow is 56x80 on a Retina screen) are kept for the drawn and touch
+    // cursors; the browser cursor picture takes them up to 64 pixels.
+    const GUEST_CURSOR_SHAPE_EDGE = 128;
+    const CSS_CURSOR_PICTURE_EDGE = 64;
     // A guest compositor turns its virtual output off after an idle timeout
     // (DPMS/screen blank).  QEMU Display1 keeps emitting a scanout, but every
     // pixel is black and no mode change is applied until the guest wakes.
@@ -3185,6 +3204,9 @@
         modifierShortcutDefaultsVersion: 1,
         exactUi: false,
         exactUiPreferenceSet: false,
+        guestSize: 'window',
+        guestHiDpi: false,
+        guestCursor: 'auto',
     });
     // Disposable, bounded uplink samples identify frames the browser painted.
     const createVideoPresentationFeedback = channelForFeedback => {
@@ -3204,7 +3226,7 @@
     // Optional encoded-frame arrival feedback. Frames pass through unchanged;
     // this does not acknowledge presentation or authorize an exact-UI paint.
     const createVideoReceiveFeedback = (scope, channelForFeedback, onDirect = null) => {
-        let showing = false;
+        let showing = false, decoding = false;
         let permitted = false, closed = false, failed = false;
         let receiver = null, worker = null, transform = null, timer = null, url = null;
         let previous = null, reports = 0;
@@ -3225,13 +3247,29 @@
             const source = `
                 let pending = false, unsupported = false, permitted = false;
                 let decoder = null, keyed = false, directOff = typeof VideoDecoder !== 'function', showing = false, sps = '';
+                // The direct decoder serves only Exact UI. Without it the stream
+                // is decoded once, by the browser: a second decode doubled the
+                // work of a software decoder, as on a TV.
+                let decoding = false, transformer = null;
                 const started = new Map();
+                const stopDecoder = () => {
+                    try { decoder?.close(); } catch (_error) { /* Already closed. */ }
+                    decoder = null; keyed = false; sps = ''; started.clear();
+                };
                 self.onmessage = event => {
                     if (event.data === 'next') pending = false;
                     else if (event.data === 'allow') permitted = true;
                     else if (event.data === 'deny') permitted = false;
                     else if (event.data === 'show') showing = true;
                     else if (event.data === 'hide') showing = false;
+                    else if (event.data === 'decode' && !decoding) {
+                        decoding = true;
+                        // The stream started earlier: ask for a key frame instead of
+                        // waiting for the next one (the server's GOP is endless).
+                        if (!keyed && !directOff) {
+                            try { transformer?.sendKeyFrameRequest?.()?.catch?.(() => {}); } catch (_error) { /* Optional. */ }
+                        }
+                    } else if (event.data === 'nodecode' && decoding) { decoding = false; stopDecoder(); }
                 };
                 // An optional presentation path: a lasting failure ends it and leaves
                 // the unchanged RTP stream decoding in the browser.
@@ -3250,8 +3288,7 @@
                     restarts = restarts.filter(at => now - at < 60000);
                     if ((error?.name !== 'EncodingError' && error?.name !== 'OperationError') || restarts.length >= 3) { directFail(error); return; }
                     restarts.push(now);
-                    try { decoder?.close(); } catch (_error) { /* A decode error already closed it. */ }
-                    decoder = null; keyed = false; sps = ''; started.clear();
+                    stopDecoder();
                     self.postMessage({ op: 'direct-restart', reason: String(error?.message ?? error).slice(0, 120) });
                 };
                 const hex = n => n.toString(16).padStart(2, '0');
@@ -3291,7 +3328,7 @@
                 };
                 const decodeDirect = frame => {
                     const key = frame.type === 'key';
-                    if (directOff || (!keyed && !key)) return;
+                    if (directOff || !decoding || (!keyed && !key)) return;
                     const bytes = new Uint8Array(frame.data);
                     if (key) {
                         const found = findSps(bytes);
@@ -3327,6 +3364,7 @@
                 };
                 self.onrtctransform = event => {
                     const t = event.transformer; let last = -Infinity;
+                    transformer = t;
                     t.readable.pipeThrough(new TransformStream({ transform(frame, controller) {
                         const now = performance.now();
                         if (permitted && !unsupported && !pending && now - last >= 16) {
@@ -3395,6 +3433,7 @@
                 receiver.transform = transform;
                 candidate.postMessage(permitted ? 'allow' : 'deny');
                 candidate.postMessage(showing ? 'show' : 'hide');
+                candidate.postMessage(decoding ? 'decode' : 'nodecode');
             } catch (_error) { disable(); }
         };
         return {
@@ -3406,6 +3445,12 @@
             show(value) {
                 showing = value === true;
                 if (worker && !failed) { worker.postMessage(showing ? 'show' : 'hide'); }
+            },
+            // Whether the worker runs its own decoder: only for Exact UI.
+            decode(value) {
+                if (decoding === (value === true)) { return; }
+                decoding = value === true;
+                if (worker && !failed) { worker.postMessage(decoding ? 'decode' : 'nodecode'); }
             },
             close() { closed = true; end(); },
             get active() { return transform !== null; },
@@ -3452,6 +3497,9 @@
             if (Object.values(MOUSE_INPUT_MODE).includes(stored.mouseInputMode)) {
                 settings.mouseInputMode = stored.mouseInputMode;
             }
+            if (GUEST_SIZES.includes(stored.guestSize)) { settings.guestSize = stored.guestSize; }
+            if (typeof stored.guestHiDpi === 'boolean') { settings.guestHiDpi = stored.guestHiDpi; }
+            if (GUEST_CURSOR_MODES.includes(stored.guestCursor)) { settings.guestCursor = stored.guestCursor; }
             for (const name of ['hostShortcuts', 'clientShortcuts']) {
                 const rules = normalizeShortcutRules(stored[name]);
                 if (rules !== null) {
@@ -3465,6 +3513,79 @@
             }
         } catch (_error) { /* A disabled/private localStorage uses defaults. */ }
         return settings;
+    };
+    // webOS turns a mouse's right button into the remote's Back key: the page
+    // gets Escape, keydown and keyup within 2 ms, and no mouse event at all
+    // (LG OLED42C51LA, webOS 11.2.0, 2026-12-25). The webOS Chromium port then
+    // goes back, and a second Back offers to close the browser. Over the guest
+    // picture such a short Escape becomes the guest's right click; a keyboard's
+    // Escape, held longer, reaches the guest as Escape. The remote's Back is
+    // just as short, so over the picture it right-clicks too; elsewhere both
+    // stay the browser's Back. Returns a keydown/keyup handler that tells
+    // whether it took the event.
+    const WEBOS_BACK_CLICK_MS = 30;
+    const createWebOSBackClick = ({ active, now, click, escape }) => {
+        let down = null;
+        return (event) => {
+            if (event.key !== 'Escape') { return false; }
+            if (event.type === 'keydown') {
+                if (down === null && !active()) { return false; }
+                if (down === null || !event.repeat) { down = now(); }
+            } else {
+                if (down === null) { return false; }
+                const held = now() - down;
+                down = null;
+                if (held < WEBOS_BACK_CLICK_MS) { click(); } else { escape(event); }
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return true;
+        };
+    };
+    // The cursor picture trial of one browser profile (storage): null until a
+    // console first sets a CSS cursor picture, 'trial' while one is set and
+    // unproven, 'ok' after it survived pointer moves, 'failed' when a console
+    // found an unfinished trial at start (its browser died with the picture).
+    const CURSOR_PICTURE_PROOF_MOVES = 20;
+    const CURSOR_PICTURE_PROOF_MS = 2000;
+    const createCursorPictureTrial = (storage, now) => {
+        const write = (verdict) => {
+            try {
+                if (!storage) { return; }
+                if (verdict === null) { storage.removeItem(CURSOR_PICTURE_STORAGE_KEY); }
+                else { storage.setItem(CURSOR_PICTURE_STORAGE_KEY, JSON.stringify({ verdict, at: now() })); }
+            } catch (_error) { /* Without storage every console tries the picture. */ }
+        };
+        let verdict = null;
+        try {
+            const stored = storage ? JSON.parse(storage.getItem(CURSOR_PICTURE_STORAGE_KEY) || 'null') : null;
+            if (stored && ['trial', 'ok', 'failed'].includes(stored.verdict)) { verdict = stored.verdict; }
+        } catch (_error) { verdict = null; }
+        if (verdict === 'trial') { verdict = 'failed'; write(verdict); }
+        let moves = 0;
+        let startedAt = 0;
+        return {
+            failed: () => verdict === 'failed',
+            verdict: () => verdict,
+            // Before a picture is set: written synchronously, so it survives
+            // a browser that dies at the next pointer move.
+            begin() {
+                if (verdict !== null) { return; }
+                verdict = 'trial'; moves = 0; startedAt = now(); write(verdict);
+            },
+            // A pointer move over the video while the picture is set.
+            move() {
+                if (verdict !== 'trial') { return; }
+                moves += 1;
+                if (moves >= CURSOR_PICTURE_PROOF_MOVES && now() - startedAt >= CURSOR_PICTURE_PROOF_MS) {
+                    verdict = 'ok'; write(verdict);
+                }
+            },
+            // A console closed in its trial proved nothing either way.
+            end() { if (verdict === 'trial') { verdict = null; write(null); } },
+            // The user asks for the picture again (Settings).
+            forget() { verdict = null; write(null); },
+        };
     };
     const writeConsoleSettings = (storage, settings) => {
         try {
@@ -4484,10 +4605,14 @@
             failure: () => reject(new Error('PVE request failed')),
         });
     });
-    const dimensions = (video, fps) => {
+    // size: one of GUEST_SIZES (see there); the console's CSS size by default.
+    const dimensions = (video, fps, size = 'window') => {
+        const fixed = /^(\d+)x(\d+)$/.exec(size);
         const box = video.getBoundingClientRect();
-        const width = Math.max(64, Math.min(16384, Math.floor(box.width / 2) * 2));
-        const height = Math.max(64, Math.min(16384, Math.floor(box.height / 2) * 2));
+        const scale = size === 'pixels' ? (video.ownerDocument?.defaultView?.devicePixelRatio || 1) : 1;
+        const even = (value) => Math.max(64, Math.min(16384, Math.floor(value / 2) * 2));
+        const width = even(fixed ? Number(fixed[1]) : box.width * scale);
+        const height = even(fixed ? Number(fixed[2]) : box.height * scale);
         return { width, height, fps };
     };
 
@@ -4560,6 +4685,22 @@
         let browserStorage = null;
         try { browserStorage = popup.localStorage; } catch (_error) { /* Defaults remain available. */ }
         const settings = readConsoleSettings(browserStorage);
+        // A browser can die on a CSS cursor picture: LG webOS Chromium
+        // (github.com/sarahahzub/WebOS-Chromium) stops with SIGTRAP, a CHECK
+        // in its browser process, at the first pointer move over any cursor
+        // image (PNG of any size, transparent, SVG), while built-in cursors and
+        // 'none' work. webOS browsers name themselves in the user agent
+        // ("Mozilla/5.0 (Web0S; Linux/SmartTV) ... Chrome/151.0.0.0 ...
+        // WebAppManager"), so 'auto' draws the cursor there from the start.
+        // For any other browser that dies the same way the page leaves a note
+        // before its first picture and replaces it once the picture has
+        // survived pointer moves; a console that finds the note at start knows
+        // the browser died with it. The note only helps where the browser
+        // outlives the write: Chromium commits localStorage seconds later.
+        const cursorPictureUnsafe = /\bWeb0S\b/.test(String((popup.navigator && popup.navigator.userAgent) || ''));
+        const cursorPictureTrial = createCursorPictureTrial(browserStorage, () => Date.now());
+        const guestCursorMode = () => settings.guestCursor !== 'auto' ? settings.guestCursor :
+            cursorPictureUnsafe || cursorPictureTrial.failed() ? 'drawn' : 'picture';
         // ---- Touch gesture -> action mapping -----------------------------
         // The single touch behaviour is "direct" (a tap acts where you touch,
         // the guest cursor is shown as an overlay).  Which finger gesture
@@ -4816,6 +4957,10 @@
             const track = video.srcObject?.getVideoTracks()[0];
             decodedPresentationAllowed = !closed && !document.hidden && exactRenderer.enabled &&
                 exactFrameSupport === true && videoRegions.width > 0;
+            // Decoding starts with the user's choice rather than the layer's
+            // start, so that it has the stream's first key frame.
+            receiveFeedback.decode(!closed && settings.exactUi && !exactUiFailed && popup.QSM_DIRECT_DECODE !== false &&
+                decodedPresenter.directUsable);
             receiveFeedback.show(decodedPresentationAllowed && popup.QSM_DIRECT_DECODE !== false && decodedPresenter.directUsable);
             decodedPresenter.configure(track, decodedPresentationAllowed);
         };
@@ -5373,6 +5518,63 @@
             specialKeys.append(action);
         }
         const settingsForm = document.createElement('div');
+        const guestSizeForm = document.createElement('div');
+        guestSizeForm.style.cssText = 'display:grid;grid-template-columns:minmax(0,1fr) 170px;gap:8px;align-items:center;margin:14px 0 4px';
+        const guestSizeInput = document.createElement('select');
+        guestSizeInput.id = 'qsm-direct-guest-size';
+        guestSizeInput.style.cssText = 'width:100%;box-sizing:border-box;padding:4px 6px';
+        const guestSizeLabel = document.createElement('label');
+        guestSizeLabel.htmlFor = guestSizeInput.id;
+        guestSizeLabel.textContent = gettext('Guest display size');
+        const screenScale = Math.round((popup.devicePixelRatio || 1) * 100) / 100;
+        for (const value of GUEST_SIZES) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = value === 'window' ? gettext('Console window') :
+                value === 'pixels' ? `${gettext('Console window, screen pixels')} (×${screenScale})` :
+                value.replace('x', ' × ');
+            guestSizeInput.append(option);
+        }
+        guestSizeInput.value = settings.guestSize;
+        guestSizeForm.append(guestSizeLabel, guestSizeInput);
+        const guestHiDpiLabel = document.createElement('label');
+        guestHiDpiLabel.style.cssText = 'display:flex;align-items:center;gap:8px;margin:6px 0 4px';
+        const guestHiDpiInput = document.createElement('input');
+        guestHiDpiInput.type = 'checkbox'; guestHiDpiInput.id = 'qsm-direct-guest-hidpi';
+        guestHiDpiInput.checked = settings.guestHiDpi;
+        const guestHiDpiText = document.createElement('span');
+        guestHiDpiText.textContent = gettext('Retina screen (HiDPI): report a Retina pixel density (218 DPI)');
+        guestHiDpiLabel.append(guestHiDpiInput, guestHiDpiText);
+        const guestCursorForm = document.createElement('label');
+        guestCursorForm.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;margin:10px 0 4px';
+        const guestCursorLabel = document.createElement('span');
+        guestCursorLabel.textContent = gettext('Guest cursor');
+        const guestCursorInput = document.createElement('select');
+        guestCursorInput.id = 'qsm-direct-guest-cursor';
+        for (const [value, text] of [
+            ['auto', gettext('Automatic')],
+            ['picture', gettext('Browser cursor picture')],
+            ['drawn', gettext('Drawn by the console')],
+            ['local', gettext('Browser pointer only')],
+        ]) {
+            const option = document.createElement('option');
+            option.value = value; option.textContent = text;
+            guestCursorInput.append(option);
+        }
+        guestCursorInput.value = settings.guestCursor;
+        guestCursorForm.append(guestCursorLabel, guestCursorInput);
+        const guestCursorHint = document.createElement('p');
+        guestCursorHint.style.cssText = 'margin:0 0 8px;color:#cbd5e1;font-size:12px;line-height:1.35';
+        const describeGuestCursor = () => {
+            guestCursorHint.textContent = gettext('The guest\'s cursor shape is normally the browser\'s cursor picture. LG webOS browsers close as soon as a page sets one, so there Automatic hides the browser pointer over the console and draws the guest\'s cursor itself; it does the same in a browser that has closed with a cursor picture before.') +
+                (cursorPictureUnsafe ? ' ' + gettext('This is a webOS browser: the console draws the cursor.') :
+                    cursorPictureTrial.failed() ? ' ' + gettext('This browser closed with a cursor picture, so the console draws the cursor. Choose Browser cursor picture to try the picture again.') : '');
+        };
+        describeGuestCursor();
+        const guestSizeHint = document.createElement('p');
+        guestSizeHint.style.cssText = 'margin:0 0 8px;color:#cbd5e1;font-size:12px;line-height:1.35';
+        guestSizeHint.textContent = gettext('Console window gives the guest the window\'s size in CSS pixels; a browser zoom or a TV browser\'s scale makes it smaller than the screen. Screen pixels or a fixed size give the guest more pixels, and the picture is scaled into the window.') + ' ' +
+            gettext('Retina reports the screen at 218 DPI instead of 96, so that macOS treats it as a Retina screen and offers its scaled resolutions. It applies from the next size request, so the guest\'s screen is configured once more when a console opens.');
         const exactUiLabel = document.createElement('label');
         exactUiLabel.style.cssText = 'display:flex;align-items:center;gap:8px;margin:14px 0 4px';
         const exactUiInput = document.createElement('input');
@@ -5382,7 +5584,10 @@
         exactUiText.textContent = gettext('Exact UI');
         exactUiLabel.append(exactUiInput, exactUiText);
         const exactUiStatus = document.createElement('div');
-        exactUiStatus.style.cssText = 'color:#cbd5e1;font-size:12px;margin:0 0 12px';
+        exactUiStatus.style.cssText = 'color:#cbd5e1;font-size:12px;margin:0 0 4px';
+        const exactUiHint = document.createElement('p');
+        exactUiHint.style.cssText = 'margin:0 0 12px;color:#cbd5e1;font-size:12px;line-height:1.35';
+        exactUiHint.textContent = gettext('Exact UI reads the decoded picture and decodes it once more. Leave it off on a TV browser that shows video on the TV\'s own decoder: reading the picture makes it decode in software.');
         exactUiInput.addEventListener('change', () => {
             settings.exactUi = exactUiInput.checked;
             settings.exactUiPreferenceSet = true;
@@ -5513,7 +5718,8 @@
             settingsHint, keyboardPolicyTitle, keyboardPolicyForm, shortcutEditor, keyboardPolicyHint, keyInputModeHint,
             mouseInputModeHint, specialKeys, keyboardUnavailableHint,
             mediaPolicyTitle, mediaPolicyHint, mediaPolicyForm, saveMediaPolicy, gesturesTitle, gesturesHint,
-            gesturesForm, resetGestures, exactUiLabel, exactUiStatus, settingsForm, settingsActions);
+            gesturesForm, resetGestures, guestSizeForm, guestHiDpiLabel, guestSizeHint, guestCursorForm, guestCursorHint, exactUiLabel, exactUiStatus, exactUiHint,
+            settingsForm, settingsActions);
         toolbar.append(status, captureKeyboard, fullscreen, copy, paste, filesButton, audio, mic, kbButton, diagButton, settingsButton);
         if (VIEWER?.standalone && VIEWER.home) {
             const guests = document.createElement('button');
@@ -5596,6 +5802,9 @@
         let pointerSequence = 0;
         // Ends a live resize of this window (see resize() below).
         let resizeTimer = null;
+        // The screen density (percent of 96 DPI) the guest was last asked
+        // for; the console's first request (the offer) is always 100.
+        let lastResizeScale = 100;
         // One look at the presented picture after a size request (status
         // line only), or the bounded re-request after a Failed answer.
         let resizeRetryTimer = null;
@@ -5700,6 +5909,12 @@
             lines.push('QSM console diagnostics');
             lines.push(`conn=${peer ? peer.connectionState : '-'} ice=${peer ? peer.iceConnectionState : '-'} gather=${peer ? peer.iceGatheringState : '-'}`);
             lines.push(`video paused=${video.paused} readyState=${video.readyState} size=${remoteVideoWidth()}x${remoteVideoHeight()}`);
+            {
+                const ask = dimensions(video, sessionFps, settings.guestSize);
+                lines.push(`guest size=${settings.guestSize} ask=${ask.width}x${ask.height} hidpi=${settings.guestHiDpi} dpr=${popup.devicePixelRatio || 1} ` +
+                    `exactUI=${exactRenderer.enabled} dark=${displayStateKnown ? displayDark : 'sampled'} ` +
+                    `cursor=${settings.guestCursor}/${guestCursorMode()} picture=${cursorPictureUnsafe ? 'webos' : cursorPictureTrial.verdict() ?? 'untried'}`);
+            }
             lines.push(`answer codec=${negotiatedVideoCodec || '?'}`);
             lines.push(`chan control=${control ? control.readyState : '-'} pointer=${pointer ? pointer.readyState : '-'}`);
             lines.push(`input focus=${popup.document.activeElement === video} sent ptr=${diagPointerSent} btn=${diagButtonSent} key=${diagKeySent} last=${diagLastInput || '-'}`);
@@ -5769,6 +5984,11 @@
         let livenessContext = null;
         let darkFrameSince = null;
         let guestAsleepHint = false;
+        // The bridge's display state (acceptDisplayState).
+        let displayStateKnown = false;
+        let displayDark = null;
+        let livenessStartedAt = 0;
+        const DISPLAY_STATE_GRACE_MS = 3000;
         let toolbarTimer = null;
         let toolbarRevealTimer = null;
         let toolbarVisible = true;
@@ -5789,6 +6009,9 @@
         const guestCursorShapes = new Map();
         let latestGuestCursor = null;
         let appliedGuestCursor = 'default';
+        // The mouse pointer's client position while it is over the video, for
+        // the drawn guest cursor; null when it left.
+        let pointerInVideo = null;
         // ``qsm-guest-cursor`` is intentionally unordered.  A delayed first
         // MouseSet is commonly (0,0); without a sequence guard it could land
         // after the actual pointer position and pin a resize/edge cursor in
@@ -6297,14 +6520,39 @@
                 if (appliedGuestCursor !== 'default') { appliedGuestCursor = 'default'; video.style.cursor = 'default'; }
                 return;
             }
+            const mode = guestCursorMode();
+            if (mode === 'local') { hideGuestCursor(); return; }
+            if (!guestReady) { hideGuestCursor(); return; }
+            guestCursor.style.display = 'none';
+            if (mode === 'drawn') {
+                // A browser that cannot take a cursor picture: draw the guest's
+                // shape at the local pointer, scaled with the picture as the
+                // guest shows it on its own screen (a Retina guest's shapes are
+                // twice as large). 'none' hides the browser pointer where the
+                // browser honours it; LG's webOS Chromium ignores it by design
+                // (WindowTreeHostPlatform::SetCursorNative), so there the TV's
+                // pointer stays on top of the drawn shape.
+                if (appliedGuestCursor !== 'none') { appliedGuestCursor = 'none'; video.style.cursor = 'none'; }
+                if (!pointerInVideo) { guestPointer.style.display = 'none'; return; }
+                const scale = viewMetrics().contain * zoomScale;
+                guestPointer.style.backgroundImage = `url("${shape.cursor_url}")`;
+                guestPointer.style.width = `${Math.max(1, shape.width * scale)}px`;
+                guestPointer.style.height = `${Math.max(1, shape.height * scale)}px`;
+                guestPointer.style.left = `${pointerInVideo.x - shape.hotspot_x * scale}px`;
+                guestPointer.style.top = `${pointerInVideo.y - shape.hotspot_y * scale}px`;
+                guestPointer.style.display = 'block';
+                return;
+            }
             // Desktop: the browser/OS draws the cursor from CSS.  A canvas
             // overlay was avoided here because it visibly jumps at a native
             // window edge when only one guest pixel moves; the OS cursor does not.
             guestPointer.style.display = 'none';
-            if (!guestReady) { hideGuestCursor(); return; }
-            guestCursor.style.display = 'none';
+            // Shapes over 64 pixels (a Retina guest's) stay the browser's arrow,
+            // as before the drawn cursor took them.
+            if (shape.width > CSS_CURSOR_PICTURE_EDGE || shape.height > CSS_CURSOR_PICTURE_EDGE) { hideGuestCursor(); return; }
             const cursor = `url("${shape.cursor_url}") ${shape.hotspot_x} ${shape.hotspot_y}, default`;
             if (cursor !== appliedGuestCursor) {
+                if (settings.guestCursor === 'auto') { cursorPictureTrial.begin(); }
                 appliedGuestCursor = cursor;
                 video.style.cursor = cursor;
             }
@@ -6313,7 +6561,8 @@
             if (!Number.isSafeInteger(message.shape_id) || message.shape_id <= 0 ||
                 !Number.isInteger(message.width) || !Number.isInteger(message.height) ||
                 !Number.isInteger(message.hotspot_x) || !Number.isInteger(message.hotspot_y) ||
-                message.width < 1 || message.width > 64 || message.height < 1 || message.height > 64 ||
+                message.width < 1 || message.width > GUEST_CURSOR_SHAPE_EDGE ||
+                message.height < 1 || message.height > GUEST_CURSOR_SHAPE_EDGE ||
                 message.hotspot_x < 0 || message.hotspot_x >= message.width ||
                 message.hotspot_y < 0 || message.hotspot_y >= message.height ||
                 typeof message.bgra_b64 !== 'string') { return; }
@@ -6441,14 +6690,42 @@
             settings.mouseInputMode = mouseInputModeInput.value;
             applyConsoleSettings();
         });
+        // A new size is asked for at once, as a full-screen change is.
+        guestSizeInput.addEventListener('change', () => {
+            if (!GUEST_SIZES.includes(guestSizeInput.value)) { guestSizeInput.value = settings.guestSize; return; }
+            settings.guestSize = guestSizeInput.value;
+            applyConsoleSettings();
+            resizeConsole(true);
+        });
+        guestHiDpiInput.addEventListener('change', () => {
+            settings.guestHiDpi = guestHiDpiInput.checked;
+            applyConsoleSettings();
+            resizeConsole(true);
+        });
+        guestCursorInput.addEventListener('change', () => {
+            if (!GUEST_CURSOR_MODES.includes(guestCursorInput.value)) { guestCursorInput.value = settings.guestCursor; return; }
+            settings.guestCursor = guestCursorInput.value;
+            // An explicit picture is a new trial for Automatic later on.
+            if (settings.guestCursor === 'picture') { cursorPictureTrial.forget(); }
+            applyConsoleSettings();
+            describeGuestCursor();
+            placeGuestCursor();
+        });
         resetSettings.addEventListener('click', () => {
             releaseHeldInput();
+            const guestSize = `${settings.guestSize}/${settings.guestHiDpi}`;
             Object.assign(settings, defaultConsoleSettings());
             clearShortcutEdit();
             for (const [name, input] of settingInputs) { input.value = String(settings[name]); }
             keyboardPriorityInput.value = settings.keyboardPriority;
             keyInputModeInput.value = settings.keyInputMode;
+            guestSizeInput.value = settings.guestSize;
+            guestHiDpiInput.checked = settings.guestHiDpi;
+            guestCursorInput.value = settings.guestCursor;
+            describeGuestCursor();
+            placeGuestCursor();
             applyConsoleSettings();
+            if (`${settings.guestSize}/${settings.guestHiDpi}` !== guestSize) { resizeConsole(true); }
         });
         settingsButton.addEventListener('click', () => setSettingsPanelOpen(!settingsPanelOpen));
         closeSettings.addEventListener('click', () => setSettingsPanelOpen(false));
@@ -7048,6 +7325,7 @@
             receiveFeedback.close();
             releaseHeldInput();
             closed = true;
+            cursorPictureTrial.end();
             releaseGuestKeyboardLock();
             inputStateEnabled = false;
             if (inputStateTimer !== null) { popup.clearInterval(inputStateTimer); inputStateTimer = null; }
@@ -7169,9 +7447,24 @@
                 return null;
             }
         };
+        // The worker tells whether the guest's source picture is black
+        // (qsm_display_state; null until its first frame), so the decoded
+        // picture is not read back here.  A TV browser that shows WebRTC
+        // video on its own video plane (LG webOS Chromium, "LG TV hardware
+        // decoder") decodes the rest of the stream in software once a page
+        // reads a picture.  Only a bridge that sends no state (older than
+        // the page) has the picture sampled, after a grace time for its
+        // control channel.
+        const acceptDisplayState = (message) => {
+            if (closed || message.version !== 1 || (message.dark !== null && typeof message.dark !== 'boolean')) { return; }
+            displayStateKnown = true;
+            displayDark = message.dark;
+            if (livenessTimer !== null) { monitorGuestLiveness(); }
+        };
         const monitorGuestLiveness = () => {
             if (closed) { return; }
-            const dark = guestFrameIsDark();
+            const dark = displayStateKnown ? displayDark :
+                Date.now() - livenessStartedAt >= DISPLAY_STATE_GRACE_MS ? guestFrameIsDark() : null;
             if (dark === true) {
                 if (darkFrameSince === null) { darkFrameSince = Date.now(); }
                 if (!guestAsleepHint && Date.now() - darkFrameSince >= GUEST_SLEEP_HINT_MS &&
@@ -7190,6 +7483,7 @@
         };
         const startLivenessMonitor = () => {
             if (livenessTimer !== null || closed) { return; }
+            livenessStartedAt = Date.now();
             livenessTimer = popup.setInterval(monitorGuestLiveness, 1000);
         };
         const updateMediaStatus = () => {
@@ -7364,16 +7658,24 @@
             const resize = (immediate = false) => {
                 const dispatch = () => {
                     resizeTimer = null;
-                    const value = dimensions(video, sessionFps);
+                    const value = dimensions(video, sessionFps, settings.guestSize);
                     const identity = `${value.width}x${value.height}@${value.fps}`;
+                    // A new density alone is a new request too: the same
+                    // size with another physical size for the guest.
+                    // 227% of 96 DPI is 218 DPI, Apple's Retina density (3840x2160 = 448x252 mm);
+                    // macOS offers its scaled resolutions by density (A16's panel: 212 ppi).
+                    const scale = settings.guestHiDpi === true ? 227 : 100;
+                    const scaleChanged = scale !== lastResizeScale;
                     // In addition to CSS layout, update the media element's
                     // intrinsic presentation box. Chromium allocates the
                     // accelerated video layer from these dimensions on some
                     // platforms; CSS alone can leave the decoded plane at a
                     // previous popup size although getBoundingClientRect()
-                    // already reports the new one.
-                    if (video.width !== value.width) { video.width = value.width; }
-                    if (video.height !== value.height) { video.height = value.height; }
+                    // already reports the new one.  It is the window's box
+                    // whatever size the guest is asked for.
+                    const box = dimensions(video, sessionFps);
+                    if (video.width !== box.width) { video.width = box.width; }
+                    if (video.height !== box.height) { video.height = box.height; }
                     const size = `${value.width}x${value.height}`;
                     // A new window size is a new request: a refusal covered
                     // only the size it answered.
@@ -7391,12 +7693,12 @@
                     // A passive Console's window never sizes the guest: the
                     // picture of the active Console's size is scaled into it.
                     if (displayPassive) { return; }
-                    if (identity === lastResize) { return; }
+                    if (!scaleChanged && identity === lastResize) { return; }
                     // The display's current size is this Console's pending
                     // request, otherwise the picture the guest presents.
                     const presented = remoteVideoWidth() > 0 && remoteVideoHeight() > 0
                         ? `${remoteVideoWidth()}x${remoteVideoHeight()}` : '';
-                    if (identity === (pendingResizeIdentity || (presented && `${presented}@${value.fps}`))) {
+                    if (!scaleChanged && identity === (pendingResizeIdentity || (presented && `${presented}@${value.fps}`))) {
                         lastResize = identity;
                         return;
                     }
@@ -7410,10 +7712,12 @@
                     }
                     // Before the control channel opens nothing is asked: its
                     // opening requests the then-current window size.
-                    if (!send({ op: 'resize', ...value })) { return; }
+                    if (!send({ op: 'resize', ...value, ...(scale !== 100 ? { scale } : {}) })) { return; }
+                    lastResizeScale = scale;
                     if (size !== lastRequestedSize) { resizeFailedRetries = 0; }
                     lastAppliedSize = presented;
-                    pendingResizeIdentity = identity;
+                    // Only the density changed: the guest shows this size already.
+                    pendingResizeIdentity = presented && `${presented}@${value.fps}` === identity ? '' : identity;
                     lastResize = identity;
                     lastResizeSentAt = Date.now();
                     lastRequestedSize = size;
@@ -7432,7 +7736,9 @@
                         // A guest that keeps its old mode is almost always one
                         // whose session is locked or whose output is off; it
                         // applies the display's pending mode when it wakes.
-                        if (guestAsleepHint || guestFrameIsDark() === null) { return; }
+                        // Without a decoded picture there is nothing to judge.
+                        if (guestAsleepHint || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+                            !remoteVideoWidth() || !remoteVideoHeight()) { return; }
                         const now = Date.now();
                         const stalled = now - Math.max(lastVideoPictureAt, lastResizeSentAt) >= RESIZE_STALL_MS;
                         if (lastAppliedSize && (stalled || now - lastResizeSentAt >= RESIZE_REVERT_MS - 50)) {
@@ -7474,7 +7780,7 @@
                 const match = /^(\d+)x(\d+)$/.exec(lastAppliedSize);
                 if (closed || displayPassive || !match) { return; }
                 const width = Number(match[1]), height = Number(match[2]);
-                if (!send({ op: 'resize', width, height, fps })) { return; }
+                if (!send({ op: 'resize', width, height, fps, ...(lastResizeScale !== 100 ? { scale: lastResizeScale } : {}) })) { return; }
                 pendingResizeIdentity = '';
                 lastResizeSentAt = Date.now();
                 refusedResizeSize = size;
@@ -7682,6 +7988,8 @@
                     acceptResizeResult(message);
                 } else if (message.op === 'qsm_display_role') {
                     acceptDisplayRole(message);
+                } else if (message.op === 'qsm_display_state') {
+                    acceptDisplayState(message);
                 }
             });
             // aiortc closes every server-side data channel while retiring a
@@ -7787,12 +8095,17 @@
                 // A real mouse is present: hand the cursor back to the OS/CSS
                 // path (hide the touch overlay) so a desktop user is unaffected.
                 if (usingTouchInput) { usingTouchInput = false; placeGuestCursor(); }
+                pointerInVideo = { x: event.clientX, y: event.clientY };
+                if (appliedGuestCursor.startsWith('url(')) { cursorPictureTrial.move(); }
+                if (guestCursorMode() === 'drawn') { placeGuestCursor(); }
                 // A missed button-up from a previous native full-screen
                 // transition becomes observable on the next ordinary move.
                 // Clear it before it can make every later click a drag.
                 moveMouse(event);
             });
             video.addEventListener('mouseleave', () => {
+                pointerInVideo = null;
+                if (guestCursorMode() === 'drawn') { placeGuestCursor(); }
                 pointerInToolbarZone = false;
                 pointerNearToolbar = false;
                 cancelToolbarReveal();
@@ -7826,6 +8139,26 @@
                 event.preventDefault();
                 event.stopPropagation();
             });
+            // webOS sends a mouse's right button as a short Escape (see
+            // createWebOSBackClick). Take it on the window, ahead of the host
+            // shortcut route that leaves Escape to the browser, i.e. Back.
+            if (cursorPictureUnsafe) {
+                const backClick = createWebOSBackClick({
+                    active: () => pointerInVideo !== null && !consolePanelOpen(),
+                    now: () => popup.performance.now(),
+                    click: () => {
+                        if (!pointerInVideo) { return; }
+                        const point = pointerForMouseEvent({ clientX: pointerInVideo.x, clientY: pointerInVideo.y });
+                        queuePointer(point); flushPointer(true);
+                        sendMouseClick(3, point);
+                    },
+                    escape: (event) => {
+                        const key = qemuKey(event, settings.keyboardPriority === KEYBOARD_PRIORITY.raw);
+                        if (key !== null) { sendKeyboard(key, true); sendKeyboard(key, false); }
+                    },
+                });
+                for (const name of ['keydown', 'keyup']) { popup.addEventListener(name, backClick, true); }
+            }
             // Touch and pen input (Android tablets/phones and other
             // touchscreens).  The mouse handlers above stay the desktop path;
             // these fire only for non-mouse pointers. A slide moves without
@@ -8190,7 +8523,7 @@
             if (!/^a=candidate:/m.test(peer.localDescription?.sdp || '')) {
                 throw new Error(gettext('The browser did not provide a WebRTC network address. Check browser network permissions and VPN settings.'));
             }
-            const requestSize = dimensions(video, sessionFps);
+            const requestSize = dimensions(video, sessionFps, settings.guestSize);
             const answer = await api(`/nodes/${encodeURIComponent(node)}/${guestKind}/${encodeURIComponent(vmid)}/qsm-direct`, {
                 sdp: peer.localDescription.sdp, width: requestSize.width, height: requestSize.height, fps: requestSize.fps,
             }, button);

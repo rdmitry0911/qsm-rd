@@ -10,6 +10,7 @@ const heldMouseButtons=new Set(),physicalHeldKeys=new Set();
 ${part('const deferredModifiers =','let fullscreenEscapePending =')}
 let diagButtonSent=0,diagLastInput='',usingTouchInput=false;
 const noteGuestInput=()=>{},ensurePlaying=()=>{},observeToolbarZone=()=>{},placeGuestCursor=()=>{};
+let appliedGuestCursor='default',pointerInVideo=null;const cursorPictureTrial={move(){}},guestCursorMode=()=>'picture',cursorPictureUnsafe=false;
 const pointerForMouseEvent=e=>({op:'mouse_position',x:e.clientX,y:e.clientY,width:1280,height:720});
 const queuePointer=p=>{latestPointer={...p,sequence:pointerSequence++};};
 const flushPointer=()=>{};

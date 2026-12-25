@@ -51,6 +51,7 @@ from extensions.browser_bridge.qsm_browser_bridge import (
     PACKET_AUDIO,
     PACKET_CONFIG,
     PACKET_CURSOR,
+    PACKET_DISPLAY,
     PACKET_END,
     PACKET_FIRST,
     PACKET_HEADER,
@@ -58,6 +59,7 @@ from extensions.browser_bridge.qsm_browser_bridge import (
     PACKET_MAGIC,
     PACKET_VIDEO_TIME,
     SharedMediaIngress,
+    UnixTapIngress,
     VIDEO_TIME_BASE,
     _AudioAssembler,
     _PacketTrack,
@@ -314,6 +316,14 @@ class BrowserBridgeAssemblerTests(unittest.TestCase):
                          (INPUT_MAGIC, INPUT_VERSION, INPUT_RESIZE, 10))
         self.assertEqual(resize[INPUT_HEADER.size:],
                          b"\x00\x00\x07\x80\x00\x00\x04\x38\x00\x3c")
+        # A Retina screen (HiDPI) adds its density, in percent of 96 DPI; the
+        # default 100 keeps the old 10-byte record.
+        dense = UnixInputEgress.encode_browser_message(
+            '{"op":"resize","width":3840,"height":2160,"fps":60,"scale":200}')
+        self.assertEqual(INPUT_HEADER.unpack_from(dense), (INPUT_MAGIC, INPUT_VERSION, INPUT_RESIZE, 12))
+        self.assertEqual(dense[INPUT_HEADER.size:], b"\x00\x00\x0f\x00\x00\x00\x08\x70\x00\x3c\x00\xc8")
+        self.assertEqual(UnixInputEgress.encode_browser_message(
+            '{"op":"resize","width":1920,"height":1080,"fps":60,"scale":100}'), resize)
 
         for raw in (
             '{"op":"mouse_position","x":1920,"y":0,"width":1920,"height":1080}',
@@ -322,6 +332,10 @@ class BrowserBridgeAssemblerTests(unittest.TestCase):
             '{"op":"keyboard","key":30,"down":1,"modifiers":0}',
             '{"op":"scroll","vertical":0,"horizontal":0,"extra":1}',
             '{"op":"resize","width":1919,"height":1080,"fps":60}',
+            '{"op":"resize","width":1920,"height":1080,"fps":60,"scale":99}',
+            '{"op":"resize","width":1920,"height":1080,"fps":60,"scale":401}',
+            '{"op":"resize","width":1920,"height":1080,"fps":60,"scale":2.0}',
+            '{"op":"mouse_button","button":1,"down":true,"scale":200}',
             '{"op":"unknown"}',
         ):
             with self.assertRaises(BridgeError):
@@ -922,6 +936,95 @@ class BrowserBridgeAsyncTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await first.close()
                 await second.close()
+                source.close()
+
+    # The worker's display state (tools/qsm_direct_media_worker.cpp,
+    # packet_display): u8 version 1, u8 state (bit 0: the picture is black).
+    @staticmethod
+    def _display_states(channel) -> list:
+        return [m for m in channel.messages if m.get("op") == "qsm_display_state"]
+
+    async def _wait_display_states(self, channel, count: int) -> list:
+        deadline = time.monotonic() + 2
+        while len(self._display_states(channel)) < count and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        return self._display_states(channel)
+
+    async def test_a_black_guest_picture_reaches_the_console_as_display_state(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qsm-browser-display.") as directory:
+            bridge = BrowserWebRtcBridge(Path(directory), fps=60)
+            channel = self._Control()
+            bridge._control_channel = channel
+            flags = PACKET_FIRST | PACKET_END | PACKET_DISPLAY
+            try:
+                video_context, _audio_context = bridge.start_taps()
+                video_path = video_context.removeprefix("unix:")
+                self._send(video_path, 1, 0, flags, bytes((1, 1)))
+                self._send(video_path, 2, 0, flags, bytes((1, 1)))
+                self._send(video_path, 3, 0, flags, bytes((1, 0)))
+                states = await self._wait_display_states(channel, 2)
+                self.assertEqual(states, [
+                    {"op": "qsm_display_state", "version": 1, "dark": True},
+                    {"op": "qsm_display_state", "version": 1, "dark": False},
+                ], "only a changed state is sent")
+                # The record is not a picture: nothing reached the video track.
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(bridge.video_track.recv(), 0.2)
+                bridge.ingress.raise_if_failed()
+                # An unknown version or state bit is a malformed local record.
+                self._send(video_path, 4, 0, flags, bytes((1, 2)))
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    try:
+                        bridge.ingress.raise_if_failed()
+                    except BridgeError:
+                        break
+                    await asyncio.sleep(0.01)
+                with self.assertRaises(BridgeError):
+                    bridge.ingress.raise_if_failed()
+                self.assertEqual(len(self._display_states(channel)), 2)
+            finally:
+                await bridge.close()
+
+    def test_display_state_record_is_strict(self) -> None:
+        flags = PACKET_FIRST | PACKET_END | PACKET_DISPLAY
+        self.assertIs(UnixTapIngress.decode_display(flags, 0, bytes((1, 1))), True)
+        self.assertIs(UnixTapIngress.decode_display(flags, 0, bytes((1, 0))), False)
+        for bad_flags, fragment, data in ((flags, 0, bytes((2, 1))), (flags, 0, bytes((1, 1, 0))),
+                                          (flags, 0, bytes((1,))), (flags, 1, bytes((1, 1))),
+                                          (flags | PACKET_IDR, 0, bytes((1, 1))), (flags, 0, bytes((1, 0x81)))):
+            with self.assertRaises(BridgeError):
+                UnixTapIngress.decode_display(bad_flags, fragment, data)
+
+    async def test_a_console_that_joins_later_gets_the_last_display_state(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qsm-browser-display-fanout.") as directory:
+            source = SharedMediaIngress(Path(directory), asyncio.get_running_loop(), fps=60)
+            source.start()
+            first = BrowserWebRtcBridge(Path(directory) / "first", fps=60, shared_media=source)
+            first_channel = self._Control()
+            first._control_channel = first_channel
+            second = None
+            flags = PACKET_FIRST | PACKET_END | PACKET_DISPLAY
+            try:
+                self.assertIsNone(first._display_state()["dark"], "unknown before the worker's first frame")
+                self._send(os.fspath(source.video_path), 1, 0, flags, bytes((1, 1)))
+                self.assertEqual(len(await self._wait_display_states(first_channel, 1)), 1)
+                # The worker sends a state only when it changes: a console
+                # opened while the guest sleeps still learns it.
+                second = BrowserWebRtcBridge(Path(directory) / "second", fps=60, shared_media=source)
+                self.assertEqual(second._display_state(), {"op": "qsm_display_state", "version": 1, "dark": True})
+                await first.close()
+                self._send(os.fspath(source.video_path), 2, 0, flags, bytes((1, 0)))
+                deadline = time.monotonic() + 2
+                while second._display_dark is not False and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                self.assertIs(second._display_dark, False)
+                self.assertEqual(len(self._display_states(first_channel)), 1, "a closed console is unsubscribed")
+                source.raise_if_failed()
+            finally:
+                await first.close()
+                if second is not None:
+                    await second.close()
                 source.close()
 
     async def test_duplicate_scanout_cursor_is_bounded_and_lost_final_position_is_refreshed(self) -> None:

@@ -100,6 +100,18 @@ int main() {
             const auto stats = qemu_server.stats();
             return stats.width_mm == 113U && stats.height_mm == 64U;
         }));
+        // A Retina screen (HiDPI): the same pixels at 192 DPI.
+        session.set_ui_info({
+            .request_id = 2U,
+            .width = 426U,
+            .height = 242U,
+            .refresh_millihz = 60000U,
+            .remote_scale_percent = 200U,
+        });
+        CHECK(wait_until(2s, [&] {
+            const auto stats = qemu_server.stats();
+            return stats.width_mm == 56U && stats.height_mm == 32U;
+        }));
         std::this_thread::sleep_for(500ms);
 
         session.stop();
@@ -255,7 +267,8 @@ int main() {
         CHECK(server_stats.listeners_registered == 1U);
         CHECK(server_stats.scanouts_sent >= 2U);
         CHECK(server_stats.updates_sent >= 5U);
-        CHECK(server_stats.resize_requests == 1U);
+        // The 426x242 request at 96 DPI and the same at 192 DPI (HiDPI).
+        CHECK(server_stats.resize_requests == 2U);
         CHECK(server_stats.keyboard_events == 2U);
         CHECK(server_stats.mouse_events == 4U);
         CHECK(server_stats.audio_listeners_registered == 1U);

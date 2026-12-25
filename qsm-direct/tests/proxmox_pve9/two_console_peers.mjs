@@ -39,7 +39,7 @@ const guestFrameIsDark = () => false;
 const revealToolbar = () => { counters.reveals += 1; };
 const stopDiag = () => {}, startLivenessMonitor = () => {}, hideToolbarSoon = () => {};
 const syncExactGeometry = () => {}, placeGuestCursor = () => {}, reflowView = () => {};
-${part('    const dimensions = (video, fps) => {', '    // kind: ')}
+${part('    const dimensions = (video, fps', '    // kind: ')}
 ${part('let resizeTimer = null;', 'let firstFrameTimer = null;')}
 ${part('const updateMediaStatus = () => {', 'const iceConfiguration = async')}
 ${part('const resize = (immediate = false) => {', 'const flushPointer = (reliable = false) => {')}
