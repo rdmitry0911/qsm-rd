@@ -23,6 +23,10 @@ struct DesktopSessionOptions {
     std::uint16_t audio_channels {2U};
     std::chrono::milliseconds audio_buffer {50};
     std::chrono::milliseconds audio_chunk {10};
+    // false: the display's own sound is not encoded, because the console's
+    // sound comes from elsewhere (submit_audio from a PCM source, e.g. a
+    // guest sound channel next to QEMU); two sources would interleave.
+    bool display_audio {true};
 };
 
 // One-QEMU-console to one encoded-media worker. Display and audio callbacks

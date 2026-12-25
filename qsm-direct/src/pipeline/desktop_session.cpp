@@ -73,7 +73,9 @@ void DesktopSession::start() {
             .on_audio = [this](std::span<const float> samples,
                                std::uint32_t sample_rate,
                                std::uint16_t channels) {
-                submit_audio(samples, sample_rate, channels);
+                if (options_.display_audio) {
+                    submit_audio(samples, sample_rate, channels);
+                }
             },
             .on_error = [this](std::string message) {
                 record_error(std::move(message));

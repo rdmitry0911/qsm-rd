@@ -326,6 +326,30 @@ void test_audio_is_converted_to_the_session_format() {
     CHECK(crossings >= 1995U && crossings <= 2005U);  // still 1 kHz
 }
 
+// --display-audio off (a VM whose sound comes from a guest channel on the PCM
+// socket): the display's own audio is not encoded, the PCM source still is.
+void test_display_audio_off_keeps_only_submitted_sound() {
+    using namespace std::chrono_literals;
+    AudioDisplay display;
+    AudioRecordingMediaAdapter media;
+    qmdp::DesktopSession session(display, media,
+                                 {.frame_wait = 5ms, .audio_buffer = 2000ms, .display_audio = false});
+    session.start();
+    std::this_thread::sleep_for(50ms);
+    {
+        std::lock_guard lock(media.mutex_);
+        CHECK(media.samples_.empty());
+    }
+    const std::vector<float> pcm(960U * 2U, 0.25F);  // 20 ms from the PCM socket
+    session.submit_audio(pcm, 48000U, 2U);
+    std::this_thread::sleep_for(50ms);
+    session.stop();
+
+    std::lock_guard lock(media.mutex_);
+    CHECK(media.samples_.size() == pcm.size());
+    CHECK(!media.samples_.empty() && media.samples_.front() == 0.25F);
+}
+
 void test_video_budget_limits_encoded_bytes_before_admitting_raw_frames() {
     using namespace std::chrono_literals;
     qmdp::VideoBudget budget;
@@ -830,6 +854,7 @@ int main() {
     test_session_state_machine();
     test_same_geometry_remap_does_not_request_an_idr();
     test_audio_is_converted_to_the_session_format();
+    test_display_audio_off_keeps_only_submitted_sound();
     test_video_budget_limits_encoded_bytes_before_admitting_raw_frames();
     test_raw_backpressure_expires_and_preserves_encoded_byte_debt();
     test_video_budget_keeps_keyframe_debt_across_rate_changes();

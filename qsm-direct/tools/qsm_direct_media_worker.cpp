@@ -241,6 +241,9 @@ struct Options {
     // its mode is the screen's, so the console never asks for a size and the
     // browser scales the picture.
     bool fixed_display {false};
+    // --display-audio off: the console's sound arrives on --pcm-fd (the
+    // terminal relays a guest sound channel), not from Display1's audio.
+    bool display_audio {true};
     // The console's own keyboard and clickpad (uinput, created by the
     // terminal): input goes to them instead of the display's Keyboard/Mouse.
     int console_keyboard_fd = -1;
@@ -270,7 +273,9 @@ struct Options {
         << "  --console-trackpad-fd N     inherited uinput clickpad of the console (pointer, clicks, wheel)\n"
         << "  --wlroots-display NAME      compositor socket name (default: lowest wayland-N)\n"
         << "  --drop-privileges USER      switch to USER after all sockets are connected\n"
-        << "  --pcm-fd N                  inherited PCM socket: desktop sound in, microphone out\n";
+        << "  --pcm-fd N                  inherited PCM socket: desktop sound in, microphone out\n"
+        << "  --display-audio on|off      encode the display's own sound (default: on); off when the\n"
+           "                              console's sound comes on --pcm-fd from a guest sound channel\n";
     std::exit(status);
 }
 
@@ -359,6 +364,12 @@ Options parse_options(int argc, char **argv) {
             }
             (argument == "--console-keyboard-fd" ? options.console_keyboard_fd
                                                  : options.console_trackpad_fd) = std::stoi(value);
+        } else if (argument == "--display-audio") {
+            const std::string_view value = next(index, argument);
+            if (value != "on" && value != "off") {
+                throw WorkerError("--display-audio must be on or off");
+            }
+            options.display_audio = value == "on";
         } else if (argument == "--fixed-display") {
             options.fixed_display = true;
         } else if (argument == "--wlroots-root") {
@@ -3133,7 +3144,7 @@ int run_with_display(const Options &options, DirectMediaAdapter &media, qmdp::IQ
         DirectMediaAdapter &media;
         ~CursorObserverReset() { media.observe_cursor({}); }
     } cursor_observer_reset {media};
-    qmdp::DesktopSession session(display, media, {.frame_wait = 20ms});
+    qmdp::DesktopSession session(display, media, {.frame_wait = 20ms, .display_audio = options.display_audio});
     session.start();
     InputReceiver input(options.input_socket, session, media, options.fps,
                         options.allow_unsupported_ui_info, options.fixed_display,

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+import ctypes
 import json
 import os
 import re
@@ -30,7 +31,7 @@ import time
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 
 PACKAGE_DIRECTORY = Path(__file__).resolve().parents[1]
@@ -1104,6 +1105,153 @@ class PcmLink:
             connection.close()
 
 
+# A VM's sound from a channel beside QEMU (v-aux's guest sound device) instead of
+# Display1's audio: on Vilnius VM 104 (macOS 26) QEMU's usb-audio stopped passing
+# any sound after a minute or two, while the guest went on playing (2026-12-25).
+# /etc/qsm-pve-direct/instances.d/<vmid>.conf, QSM_DIRECT_SOUND_SOURCE:
+#   display              QEMU's Display1 audio, encoded by the worker (the default)
+#   socket:/abs/path     a UNIX stream of raw 48 kHz stereo s16le both ways, the
+#                        protocol of a container session's audio.sock: the guest's
+#                        sound in, the console's microphone out
+#   pulse:SERVER#SOURCE  a PulseAudio source recorded through libpulse-simple, e.g.
+#                        a null sink's monitor:
+#                        pulse:unix:/run/qsm-pve-direct/104/sound/native#qsm-104.monitor
+# Anything else keeps Display1's audio and says why.
+def _vm_sound_source(policy: Mapping[str, str]) -> tuple[str, str, str] | None:
+    value = (policy.get("QSM_DIRECT_SOUND_SOURCE") or "display").strip()
+    if value == "display":
+        return None
+    if value.startswith("socket:"):
+        path = value.removeprefix("socket:")
+        if path.startswith("/") and "\0" not in path and len(path.encode()) < 108:
+            return ("socket", path, "")
+    elif value.startswith("pulse:"):
+        server, separator, source = value.removeprefix("pulse:").partition("#")
+        if server and separator and source and "\0" not in value and len(value) <= 512:
+            return ("pulse", server, source)
+    print(f"qsm-direct-terminal: QSM_DIRECT_SOUND_SOURCE={value!r} is not display, socket:/PATH or "
+          "pulse:SERVER#SOURCE; using Display1 audio", file=sys.stderr, flush=True)
+    return None
+
+
+def _unix_stream_connector(path: str) -> Callable[[float], socket.socket]:
+    def connect(timeout: float) -> socket.socket:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        try:
+            connection.settimeout(timeout)
+            connection.connect(path)
+        except OSError:
+            connection.close()
+            raise
+        return connection
+    return connect
+
+
+class TransportPcm:
+    """The PCM link of a transport as it is now: a restarted worker gets a new one."""
+
+    def __init__(self) -> None:
+        self.transport: DirectVmTransport | None = None
+
+    def send(self, kind: int, pcm: bytes) -> None:
+        transport = self.transport
+        link = transport.pcm if transport is not None else None
+        if link is not None:
+            link.send(kind, pcm)
+
+
+class PulseSourceRelay:
+    """A VM's sound from a PulseAudio source (QSM_DIRECT_SOUND_SOURCE=pulse:...).
+
+    libpulse-simple records 20 ms blocks of 48 kHz stereo s16le (the server
+    converts), and each block goes to the worker as desktop sound.  The server
+    may start after the console, or restart: keep reconnecting every 2 s.
+    Nothing goes back: the console's microphone stays on Display1.
+    """
+
+    RETRY_SECONDS = 2.0
+    _STREAM_RECORD = 2      # pa_stream_direction_t PA_STREAM_RECORD
+    _SAMPLE_S16LE = 3       # pa_sample_format_t PA_SAMPLE_S16LE
+    _NO_VALUE = 0xFFFFFFFF  # (uint32_t) -1: the server's default
+
+    class _SampleSpec(ctypes.Structure):
+        _fields_ = [("format", ctypes.c_int), ("rate", ctypes.c_uint32), ("channels", ctypes.c_uint8)]
+
+    class _BufferAttr(ctypes.Structure):
+        _fields_ = [("maxlength", ctypes.c_uint32), ("tlength", ctypes.c_uint32), ("prebuf", ctypes.c_uint32),
+                    ("minreq", ctypes.c_uint32), ("fragsize", ctypes.c_uint32)]
+
+    def __init__(self, server: str, source: str, pcm: PcmLink | TransportPcm,
+                 library: str = "libpulse-simple.so.0") -> None:
+        self._server = server
+        self._source = source
+        self._pcm = pcm
+        self._library = library
+        self._stopping = threading.Event()
+        self.blocks = 0
+        self.failures = 0
+        self._thread = threading.Thread(target=self._run, name="qsm-vm-sound", daemon=True)
+        self._thread.start()
+
+    def _load(self) -> ctypes.CDLL:
+        lib = ctypes.CDLL(self._library)
+        lib.pa_simple_new.restype = ctypes.c_void_p
+        lib.pa_simple_new.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
+                                      ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.POINTER(ctypes.c_int)]
+        lib.pa_simple_read.restype = ctypes.c_int
+        lib.pa_simple_read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                       ctypes.POINTER(ctypes.c_int)]
+        lib.pa_simple_free.restype = None
+        lib.pa_simple_free.argtypes = [ctypes.c_void_p]
+        return lib
+
+    def _run(self) -> None:
+        try:
+            lib = self._load()
+        except (OSError, AttributeError) as error:
+            print(f"qsm-direct-terminal: VM sound from PulseAudio unavailable: {error}", file=sys.stderr, flush=True)
+            return
+        spec = self._SampleSpec(self._SAMPLE_S16LE, 48000, 2)
+        attr = self._BufferAttr(self._NO_VALUE, self._NO_VALUE, self._NO_VALUE, self._NO_VALUE, PCM_FRAME_BYTES)
+        block = ctypes.create_string_buffer(PCM_FRAME_BYTES)
+        reported = False
+        while not self._stopping.is_set():
+            error = ctypes.c_int(0)
+            handle = lib.pa_simple_new(self._server.encode(), b"QSM Direct console", self._STREAM_RECORD,
+                                       self._source.encode(), b"VM sound", ctypes.byref(spec), None,
+                                       ctypes.byref(attr), ctypes.byref(error))
+            if not handle:
+                self.failures += 1
+                if not reported:
+                    print(f"qsm-direct-terminal: VM sound: cannot record {self._source} on {self._server} "
+                          f"(PulseAudio error {error.value}); retrying every {self.RETRY_SECONDS:g} s",
+                          file=sys.stderr, flush=True)
+                    reported = True
+                self._stopping.wait(self.RETRY_SECONDS)
+                continue
+            if reported:
+                print(f"qsm-direct-terminal: VM sound: recording {self._source}", file=sys.stderr, flush=True)
+                reported = False
+            try:
+                while not self._stopping.is_set():
+                    if lib.pa_simple_read(handle, block, PCM_FRAME_BYTES, ctypes.byref(error)) < 0:
+                        self.failures += 1
+                        break
+                    self.blocks += 1
+                    self._pcm.send(PCM_DESKTOP_SOUND, block.raw)
+            finally:
+                lib.pa_simple_free(handle)
+            self._stopping.wait(min(0.5, self.RETRY_SECONDS))
+
+    def microphone(self, pcm: bytes) -> None:
+        return
+
+    def close(self) -> None:
+        self._stopping.set()
+        self._thread.join(timeout=1.0)
+
+
 class MicrophoneRoute:
     """One microphone at a time for a console with several viewers.
 
@@ -1431,7 +1579,7 @@ class DirectVmTransport:
     attached_by_pve: bool = False
     pcm: PcmLink | None = None
     microphone: MicrophoneRoute | None = None
-    audio_relay: ContainerAudioRelay | None = None
+    audio_relay: ContainerAudioRelay | PulseSourceRelay | None = None
     remove_desktop_listener: Callable[[], None] | None = None
     # A container's file helper listens apart from its clipboard agent, per console.
     file_connector: Callable[[float], socket.socket] | None = None
@@ -2230,6 +2378,7 @@ class DirectSessionManager:
         pcm_ours, pcm_theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         panel_display: socket.socket | None = None
         console_fds: dict[str, int] = {}
+        relay: ContainerAudioRelay | PulseSourceRelay | None = None
         try:
             media.start()
             input_egress.start()
@@ -2313,6 +2462,9 @@ class DirectSessionManager:
                 arguments.append("--allow-unsupported-ui-info")
             if physical_display:
                 arguments.append("--fixed-display")
+            sound = _vm_sound_source(policy)
+            if sound is not None:
+                arguments.extend(["--display-audio", "off"])
             for kind, fd in console_fds.items():
                 arguments.extend([f"--console-{kind}-fd", str(fd)])
             capture_node = _capture_render_node(config or "", profile,
@@ -2368,6 +2520,11 @@ class DirectSessionManager:
                          if config is not None and _managed_guest_channel_enabled(
                              config, vmid, self._vm_runtime_directory) else None)
             pcm = PcmLink(pcm_ours)
+            sound_pcm = TransportPcm()
+            if sound is not None and sound[0] == "socket":
+                relay = ContainerAudioRelay(_unix_stream_connector(sound[1]), sound_pcm)
+            elif sound is not None:
+                relay = PulseSourceRelay(sound[1], sound[2], sound_pcm)
             transport = DirectVmTransport(
                 vmid=vmid, worker=worker, media=media, input=input_egress, directory=directory,
                 qemu_generation=generation, codec=codec, video_bitrate_kbps=_video_bitrate_kbps(policy),
@@ -2376,10 +2533,16 @@ class DirectSessionManager:
                                            "h264_v4l2m2m", "hevc_v4l2m2m"},
                 hardware=encoder != "libx264", guest=guest,
                 attached_by_pve=display_fd is not None or shared_profile is not None, pcm=pcm,
-                microphone=MicrophoneRoute(lambda data: transport.pcm.send(PCM_MICROPHONE, data)),
+                audio_relay=relay,
+                microphone=(MicrophoneRoute(relay.microphone) if isinstance(relay, ContainerAudioRelay)
+                            else MicrophoneRoute(lambda data: transport.pcm.send(PCM_MICROPHONE, data))),
                 gpu_state_dir=gpu_state_dir, worker_arguments=restart_arguments,
                 worker_pcm_index=(restart_arguments.index("--pcm-fd") + 1
                                   if restart_arguments is not None else -1))
+            sound_pcm.transport = transport
+            if sound is not None:
+                print(f"qsm-direct-terminal: VM sound vmid={vmid} from {sound[0]}:{sound[1]}"
+                      f"{'#' + sound[2] if sound[2] else ''}", file=sys.stderr, flush=True)
             if gpu_state_dir is not None:
                 _, transport.gpu_acked_seq = _vhost_user_display_state(gpu_state_dir)
                 _write_vhost_user_display_file(gpu_state_dir, "gpu-state.client", f"pid={os.getpid()}\n")
@@ -2392,6 +2555,8 @@ class DirectSessionManager:
             )
             return transport
         except BaseException:
+            if relay is not None:
+                relay.close()
             if guest is not None:
                 guest.close()
             if worker is not None:
