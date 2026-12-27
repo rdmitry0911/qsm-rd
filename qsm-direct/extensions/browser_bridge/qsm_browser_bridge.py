@@ -52,6 +52,7 @@ from aiortc import (MediaStreamTrack, RTCPeerConnection, RTCSessionDescription,
                     RTCRtpSender)
 from aiortc import codecs as aiortc_codecs
 from aiortc import clock as aiortc_clock
+import aiortc.rtcrtpreceiver as aiortc_rtcrtpreceiver
 import aiortc.rtcrtpsender as aiortc_rtcrtpsender
 from aiortc.codecs.h264 import H264Encoder
 from aiortc.mediastreams import convert_timebase
@@ -279,6 +280,9 @@ _H265_FMTP_VALUE = re.compile(r"\A[A-Za-z0-9]{1,32}\Z")
 _HEVC_CODEC_LOCK = threading.Lock()
 _HEVC_PACKETIZER_INSTALLED = False
 _H264_PACKETIZER_INSTALLED = False
+_AUDIO_RED_INSTALLED = False
+# RFC 2198 redundant audio packets keep within the same VPN-safe budget.
+AUDIO_RED_PAYLOAD_MAX = VIDEO_RTP_PAYLOAD_MAX
 
 
 # Loss-ceiling method of AdaptiveVideoRate: work at this share of the rate
@@ -1117,6 +1121,135 @@ def _install_h264_packetizer() -> None:
             return original(codec)
         aiortc_rtcrtpsender.get_encoder = get_encoder
         _H264_PACKETIZER_INSTALLED = True
+
+
+class _RedPacketizer:
+    """RFC 2198 audio redundancy for already encoded Opus packets.
+
+    Each RTP packet carries the previous Opus packet before the current one.
+    The browser then replaces one lost packet by its copy instead of
+    concealing 20 ms. A relay that drops datagrams while a video burst fills
+    its buffer mostly loses single audio packets, which this recovers. A
+    packet too large for two, or after a timestamp jump, goes alone.
+    """
+
+    def __init__(self, primary_payload_type: int) -> None:
+        if not 0 <= primary_payload_type <= 127:
+            raise ValueError("invalid RED primary payload type")
+        self.primary_payload_type = primary_payload_type
+        self._previous: tuple[int, bytes] | None = None
+
+    def pack(self, packet: Any) -> tuple[list[bytes], int]:
+        timestamp = convert_timebase(packet.pts, packet.time_base, AUDIO_TIME_BASE)
+        data = bytes(packet)
+        previous, self._previous = self._previous, (timestamp, data)
+        primary = bytes([self.primary_payload_type]) + data
+        if previous is not None:
+            offset = timestamp - previous[0]
+            redundant = previous[1]
+            if (0 < offset < 1 << 14 and len(redundant) < 1 << 10 and
+                    5 + len(redundant) + len(data) <= AUDIO_RED_PAYLOAD_MAX):
+                header = struct.pack("!I", 1 << 31 | self.primary_payload_type << 24 |
+                                     offset << 10 | len(redundant))
+                return [header + primary[:1] + redundant + data], timestamp
+        return [primary], timestamp
+
+
+def _red_primary(payload: bytes) -> bytes | None:
+    """The primary block of an RFC 2198 payload, or None if malformed."""
+    position = skipped = 0
+    while position < len(payload) and payload[position] & 0x80:
+        if position + 4 > len(payload):
+            return None
+        skipped += int.from_bytes(payload[position + 2:position + 4], "big") & 0x3FF
+        position += 4
+    position += 1 + skipped
+    return payload[position:] if position <= len(payload) else None
+
+
+class _RedDecoder:
+    """The browser's microphone, when it sends RED: decode the primary."""
+
+    def __init__(self, decoder: Any) -> None:
+        self._decoder = decoder
+
+    def decode(self, encoded_frame: Any) -> list[Any]:
+        primary = _red_primary(encoded_frame.data)
+        if not primary:
+            return []
+        encoded_frame.data = primary
+        return self._decoder.decode(encoded_frame)
+
+
+def _install_audio_red() -> None:
+    """Offer RFC 2198 redundant Opus to browsers that offer it themselves."""
+    global _AUDIO_RED_INSTALLED
+    with _HEVC_CODEC_LOCK:
+        if _AUDIO_RED_INSTALLED:
+            return
+        codecs = aiortc_codecs.CODECS["audio"]
+        if not any(codec.mimeType.lower() == "audio/red" for codec in codecs):
+            # The answer takes the browser's payload types; see
+            # _apply_audio_red_offer.
+            codecs.append(RTCRtpCodecParameters(mimeType="audio/red", clockRate=48_000,
+                                                channels=2, payloadType=63))
+        send = aiortc_rtcrtpsender.get_encoder
+
+        def get_encoder(codec: RTCRtpCodecParameters) -> object:
+            if codec.mimeType.lower() == "audio/red":
+                return _RedPacketizer(next(int(key.split("/")[0]) for key in codec.parameters))
+            return send(codec)
+        aiortc_rtcrtpsender.get_encoder = get_encoder
+        receive = aiortc_rtcrtpreceiver.get_decoder
+
+        def get_decoder(codec: RTCRtpCodecParameters) -> object:
+            if codec.mimeType.lower() == "audio/red":
+                return _RedDecoder(receive(RTCRtpCodecParameters(
+                    mimeType="audio/opus", clockRate=48_000, channels=2, payloadType=111)))
+            return receive(codec)
+        aiortc_rtcrtpreceiver.get_decoder = get_decoder
+        _AUDIO_RED_INSTALLED = True
+
+
+def _audio_red_enabled() -> bool:
+    return os.environ.get("QSM_DIRECT_AUDIO_RED", "1") != "0"
+
+
+def _red_offer_payload_type(sdp: str) -> int | None:
+    """The payload type of the browser's RED line in its first audio section."""
+    audio = False
+    for line in sdp.splitlines():
+        if line.startswith("m="):
+            if audio:
+                return None
+            audio = line.startswith("m=audio ")
+        elif audio:
+            match = re.fullmatch(r"a=rtpmap:(\d+) red/48000/2", line.strip(), re.IGNORECASE)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _apply_audio_red_offer(transceiver: object, sdp: str) -> bool:
+    """Give the negotiated RED codec the browser's payload types.
+
+    aiortc keeps its own payload type for a static-range value such as
+    Chrome's 63, and its own empty fmtp. The answer and our packets must use
+    the browser's RED payload type and name its Opus payload type as the
+    block type. Without a usable offer RED is dropped and Opus goes alone.
+    """
+    codecs = list(getattr(transceiver, "_codecs", []))
+    red = next((c for c in codecs if c.mimeType.lower() == "audio/red"), None)
+    if red is None:
+        return False
+    opus = next((c for c in codecs if c.mimeType.lower() == "audio/opus"), None)
+    offered = _red_offer_payload_type(sdp)
+    if opus is None or offered is None:
+        transceiver._codecs = [c for c in codecs if c is not red]
+        return False
+    red.payloadType = offered
+    red.parameters = {f"{opus.payloadType}/{opus.payloadType}": None}
+    return True
 
 
 class _HevcPacketizer:
@@ -3008,6 +3141,8 @@ class BrowserWebRtcBridge:
         _install_h264_packetizer()
         if video_codec == "hevc":
             _install_hevc_packetizer()
+        if _audio_red_enabled():
+            _install_audio_red()
         try:
             self._loop = asyncio.get_running_loop()
         except RuntimeError as error:
@@ -3114,6 +3249,12 @@ class BrowserWebRtcBridge:
         self._on_microphone = on_microphone
         self._microphone_task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
+        # The receiver's reports for the audio stream: lost packets and
+        # interarrival jitter, as the browser counted them.
+        self._audio_remote_lost = 0
+        self._audio_loss_fraction = 0
+        self._audio_jitter_ms = 0.
+        self.audio_red = False
         self._pc.on("track", self._on_track)
 
         @self._pc.on("iceconnectionstatechange")
@@ -3156,10 +3297,15 @@ class BrowserWebRtcBridge:
             fraction = getattr(remote, "fractionLost", 0)
             rtt = getattr(remote, "roundTripTime", None)
             rtt_ms = round(rtt * 1000) if rtt is not None else -1
+            audio_out = next((r for r in report.values()
+                              if r.type == "outbound-rtp" and r.kind == "audio"), None)
             print(f"qsm-direct-terminal: media health video_fps={(frames - previous_frames) / max(0.001, now - previous_time):.1f} "
                   f"queue={self.video_track._queue.qsize()} drops={self.video_track.dropped_units} "
                   f"overflows={self.video_track.overflows} waiting_idr={int(self.video_track._waiting_for_keyframe)} "
                   f"remote_lost={loss} loss_fraction={fraction} rtt_ms={rtt_ms} "
+                  f"audio_sent={getattr(audio_out, 'packetsSent', 0)} audio_remote_lost={self._audio_remote_lost} "
+                  f"audio_loss_fraction={self._audio_loss_fraction} audio_jitter_ms={self._audio_jitter_ms:.1f} "
+                  f"audio_red={int(self.audio_red)} "
                   f"bitrate_kbps={self._video_rate.current_kbps} maximum_kbps={self._video_rate.maximum_kbps} "
                   f"paced_packets={self._video_pacer.sent_packets} paced_bytes={self._video_pacer.sent_bytes} "
                   f"ui_on={int(self._ui_peer.enabled)} "
@@ -3861,6 +4007,39 @@ class BrowserWebRtcBridge:
 
         sender._next_encoded_frame = budgeted
 
+    def _attach_audio_loss_report(self, sender: object) -> None:
+        """Log the browser's audio loss as it reports it, with its time.
+
+        Opus has no retransmission here: every lost packet is 20 ms the
+        browser conceals. Only counters are logged, no media or addresses.
+        """
+        receive_rtcp = getattr(sender, "_handle_rtcp_packet", None)
+        if not callable(receive_rtcp):
+            return
+
+        async def receive_with_audio_loss(packet: object) -> None:
+            await receive_rtcp(packet)
+            if not isinstance(packet, (RtcpRrPacket, RtcpSrPacket)):
+                return
+            report = next((r for r in packet.reports if r.ssrc == sender._ssrc), None)
+            if report is None:
+                return
+            self._record_audio_report(report.packets_lost, report.fraction_lost, report.jitter)
+
+        setattr(sender, "_handle_rtcp_packet", receive_with_audio_loss)
+
+    def _record_audio_report(self, packets_lost: int, fraction_lost: int, jitter: int) -> None:
+        previous = self._audio_remote_lost
+        self._audio_remote_lost = packets_lost
+        self._audio_loss_fraction = fraction_lost
+        # RTP timestamp units of the 48 kHz Opus clock.
+        self._audio_jitter_ms = jitter / 48
+        if packets_lost > previous:
+            print(f"qsm-direct-terminal: audio loss lost={packets_lost - previous} "
+                  f"remote_lost={packets_lost} loss_fraction={fraction_lost} "
+                  f"jitter_ms={self._audio_jitter_ms:.1f} bitrate_kbps={self._video_rate.current_kbps}",
+                  file=sys.stderr, flush=True)
+
     def _attach_video_recovery(self, sender: object) -> None:
         """Bridge RTCP PLI to the external Display1 encoder.
 
@@ -3987,6 +4166,7 @@ class BrowserWebRtcBridge:
         video_sender = self._pc.addTrack(self.video_track)
         audio_sender = self._pc.addTrack(self.audio_track)
         self._attach_video_recovery(video_sender)
+        self._attach_audio_loss_report(audio_sender)
         self._attach_video_frame_budget(video_sender)
         if self.video_codec == "hevc":
             # Answer with the browser's own payload type and its
@@ -4003,12 +4183,16 @@ class BrowserWebRtcBridge:
                 transceiver.setCodecPreferences(video_codecs)
             elif transceiver.sender == audio_sender:
                 # Keep aiortc's built-in Opus capability only.  It packetizes
-                # an av.Packet unchanged rather than re-encoding it.
-                opus = [codec for codec in RTCRtpSender.getCapabilities("audio").codecs
-                        if codec.mimeType.lower() == "audio/opus"]
+                # an av.Packet unchanged rather than re-encoding it.  RED
+                # (RFC 2198) first, when the browser offers it: the same Opus
+                # packets, each one also carrying its predecessor.
+                capabilities = RTCRtpSender.getCapabilities("audio").codecs
+                opus = [codec for codec in capabilities if codec.mimeType.lower() == "audio/opus"]
                 if not opus:
                     raise BridgeError("WebRTC Opus packetizer is unavailable")
-                transceiver.setCodecPreferences(opus)
+                red = ([codec for codec in capabilities if codec.mimeType.lower() == "audio/red"]
+                       if _audio_red_enabled() else [])
+                transceiver.setCodecPreferences(red[:1] + opus)
         candidate_lines = [line.split() for line in sdp.splitlines()
                            if line.startswith("a=candidate:")]
         mdns_candidates = sum(len(parts) > 4 and parts[4].endswith(".local")
@@ -4031,6 +4215,9 @@ class BrowserWebRtcBridge:
         if application_mid is not None:
             ice_offer = _exclude_bundle_mid(ice_offer, application_mid)
         await self._pc.setRemoteDescription(RTCSessionDescription(sdp=ice_offer, type=sdp_type))
+        for transceiver in self._pc.getTransceivers():
+            if transceiver.sender == audio_sender:
+                self.audio_red = _apply_audio_red_offer(transceiver, ice_offer)
         # BUNDLE may replace the sender's DTLS transport during the remote
         # description. Hook its final transport before the local answer can
         # start RTP. The SSRC check leaves bundled audio and RTCP unpaced;
@@ -4041,7 +4228,9 @@ class BrowserWebRtcBridge:
         def negotiated_twcc(sender: object) -> bool:
             for transceiver in self._pc.getTransceivers():
                 if transceiver.sender is sender:
-                    codecs = getattr(transceiver, '_codecs', [])
+                    # RED carries Opus; browsers state its feedback on Opus.
+                    codecs = [c for c in getattr(transceiver, '_codecs', [])
+                              if c.mimeType.lower() != 'audio/red']
                     return bool(codecs and any(fb.type == 'transport-cc' for fb in codecs[0].rtcpFeedback) and
                                 any(ext.uri == transport_feedback.URI for ext in
                                     getattr(transceiver, '_headerExtensions', [])))

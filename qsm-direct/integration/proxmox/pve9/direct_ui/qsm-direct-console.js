@@ -5996,11 +5996,12 @@
             try {
                 if (peer) {
                     const stats = await peer.getStats();
-                    let inbound = null; const codecs = new Map();
+                    let inbound = null; let audio = null; const codecs = new Map();
                     const cands = new Map(); const pairs = [];
                     stats.forEach((report) => {
                         if (report.type === 'codec') { codecs.set(report.id, report.mimeType); }
                         if (report.type === 'inbound-rtp' && report.kind === 'video') { inbound = report; }
+                        if (report.type === 'inbound-rtp' && report.kind === 'audio') { audio = report; }
                         if (report.type === 'local-candidate' || report.type === 'remote-candidate') { cands.set(report.id, report); }
                         if (report.type === 'candidate-pair') { pairs.push(report); }
                     });
@@ -6023,6 +6024,16 @@
                         lines.push(`codec=${codecs.get(inbound.codecId) || inbound.codecId || '?'}`);
                     } else {
                         lines.push('no inbound-rtp video report');
+                    }
+                    if (audio) {
+                        // Every lost Opus packet is 20 ms the browser fills in:
+                        // concealed samples are what a listener hears as a click.
+                        const emitted = audio.jitterBufferEmittedCount || 0;
+                        const buffer = emitted ? Math.round(1000 * (audio.jitterBufferDelay || 0) / emitted) : 0;
+                        lines.push(`audio pkts=${audio.packetsReceived || 0} lost=${audio.packetsLost || 0} ` +
+                            `concealed=${audio.concealedSamples || 0}/${audio.totalSamplesReceived || 0} ` +
+                            `events=${audio.concealmentEvents || 0} buffer=${buffer}ms ` +
+                            `stretch=${audio.insertedSamplesForDeceleration || 0}/${audio.removedSamplesForAcceleration || 0}`);
                     }
                 }
             } catch (error) { lines.push('getStats: ' + String(error).slice(0, 80)); }

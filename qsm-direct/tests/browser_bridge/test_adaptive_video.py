@@ -2086,6 +2086,31 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(bridge,rate._receivers)
             self.assertNotIn(bridge,rate._listeners)
 
+    async def test_audio_receiver_reports_are_logged_with_their_time(self):
+        rate=AdaptiveVideoRate(8000,lambda kbps:None)
+        with tempfile.TemporaryDirectory() as directory:
+            bridge=BrowserWebRtcBridge(Path(directory),video_rate=rate)
+            sender=SimpleNamespace(_ssrc=77,_handle_rtcp_packet=AsyncMock())
+            original=sender._handle_rtcp_packet
+            bridge._attach_audio_loss_report(sender)
+            def rr(ssrc,lost,fraction=0,jitter=0):
+                return RtcpRrPacket(ssrc=1,reports=[RtcpReceiverInfo(ssrc=ssrc,fraction_lost=fraction,
+                    packets_lost=lost,highest_sequence=1000,jitter=jitter,lsr=0,dlsr=0)])
+            stderr=io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                # Another stream's report block is not the audio's.
+                await sender._handle_rtcp_packet(rr(123,50))
+                await sender._handle_rtcp_packet(rr(77,0,jitter=96))
+                await sender._handle_rtcp_packet(rr(77,3,fraction=5,jitter=480))
+                await sender._handle_rtcp_packet(rr(77,3,jitter=480))
+            self.assertEqual(original.await_count,4)
+            lines=[l for l in stderr.getvalue().splitlines() if 'audio loss' in l]
+            self.assertEqual(len(lines),1,stderr.getvalue())
+            self.assertIn('lost=3 remote_lost=3 loss_fraction=5 jitter_ms=10.0',lines[0])
+            self.assertEqual((bridge._audio_remote_lost,bridge._audio_jitter_ms),(3,10.))
+            await bridge.close()
+
+
 
 class LossCeilingTests(unittest.TestCase):
     """The rate where loss begins is learned, not configured.
