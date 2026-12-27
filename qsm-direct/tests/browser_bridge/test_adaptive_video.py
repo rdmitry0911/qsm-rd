@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Deterministic controller and real private-worker protocol checks."""
 import asyncio
+import contextlib
 import gzip
+import io
 import json
 import os
 import socket
@@ -524,7 +526,7 @@ class RateTests(unittest.TestCase):
             self.now = t
             self.rr(sending_kbps=64)
         self.assertEqual(self.applied, [10000])
-        for t in range(120, 180):
+        for t in range(120, 240):
             self.now = t
             self.rr(sending_kbps=18000)
         self.assertEqual(self.rate.current_kbps, 20000)
@@ -554,11 +556,12 @@ class RateTests(unittest.TestCase):
         self.rr(loss=.2)
         changes = []
         self.rate._apply = lambda rate: changes.append((self.now, rate))
-        for t in range(3, 120):
+        for t in range(3, 180):
             self.now = t
             self.rr()
         self.assertEqual(self.rate.current_kbps, 20000)
-        self.assertLessEqual(len(changes), 4)
+        # Large steps up to the learned loss ceiling, then small probes.
+        self.assertLessEqual(len(changes), 7)
         self.assertTrue(all(b[0] - a[0] >= 10 for a, b in zip(changes, changes[1:])))
 
     def test_shared_slow_viewer_and_removal(self):
@@ -637,7 +640,8 @@ class RateTests(unittest.TestCase):
         self.now = 2
         self.rr(loss=.2)
         total = 0
-        for n in range(30, 700):
+        # Above the learned loss ceiling (90% of 20 Mbit/s) only small probes.
+        for n in range(30, 1200):
             self.now = n / 10
             current = self.rate.current_kbps
             total += int(current * .55 * 1000 / 8 / 10)
@@ -692,7 +696,7 @@ class RateTests(unittest.TestCase):
         changes = []
         self.rate._apply = lambda value: changes.append((self.now, value))
         total = 0
-        for n in range(30, 500):
+        for n in range(30, 900):
             self.now = n / 10
             total += int((64 if idle else self.rate.current_kbps * .55) * 1000 / 8 / 10)
             self.rate.received_report('a', self.now - .02, total)
@@ -706,7 +710,14 @@ class RateTests(unittest.TestCase):
         changes = self.receipt_recovery()
         self.assertEqual(self.rate.current_kbps, 20000)
         self.assertGreaterEqual(changes[0][0], 12)
-        self.assertTrue(all(6 <= b[0] - a[0] < 7 for a, b in zip(changes, changes[1:])), changes)
+        # Up to the learned loss ceiling (18 Mbit/s) every 6 s; small probes
+        # above it, where the loss was, at least 10 s apart.
+        below = [c for c in changes if c[1] <= 18000]
+        above = changes[len(below) - 1:]
+        self.assertEqual(below[-1][1], 18000)
+        self.assertTrue(all(6 <= b[0] - a[0] < 7 for a, b in zip(below, below[1:])), changes)
+        self.assertTrue(all(b[0] - a[0] >= 10 for a, b in zip(above, above[1:])), changes)
+        self.assertTrue(all(b[1] <= a[1] * 1.06 for a, b in zip(above, above[1:])), changes)
 
     def test_mixed_legacy_viewer_retains_ten_second_probe_spacing(self):
         changes = self.receipt_recovery(mixed=True)
@@ -2075,4 +2086,72 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(bridge,rate._receivers)
             self.assertNotIn(bridge,rate._listeners)
 
-if __name__=='__main__':unittest.main()
+
+class LossCeilingTests(unittest.TestCase):
+    """The rate where loss begins is learned, not configured.
+
+    The 2026-12-25 webOS TV session: loss whenever the target passed about
+    18 Mbit/s while the content-limited encoder delivered only about half
+    of its target. The controller used to climb back every 10-12 s.
+    Here the encoder delivers 75% of its target: a smaller share is app-
+    limited for RR-only feedback and makes no probe at all.
+    """
+
+    def setUp(self):
+        self.now = 0.
+        self.cuts = []
+        self.rate = AdaptiveVideoRate(50000, lambda kbps: None, clock=lambda: self.now)
+
+    def rr(self, loss=0., sending_kbps=0.):
+        state = self.rate._receivers.get('tv')
+        seq = (state.sequence + 1000) if state and state.sequence is not None else 1000
+        lost = (state.lost if state else 0) + int(1000 * loss)
+        sent = (state.sent_bytes or 0) if state else 0
+        elapsed = self.now - state.sent_time if state else 0
+        sent += int(sending_kbps * 1000 / 8 * elapsed)
+        before = self.rate.current_kbps
+        self.rate.receiver_report('tv', SimpleNamespace(highest_sequence=seq, packets_lost=lost,
+                                                        fraction_lost=int(loss * 256)), .02, sent)
+        if self.rate.current_kbps < before:
+            self.cuts.append((self.now, before, self.rate.current_kbps))
+
+    def run_path(self, start, end, limit_kbps):
+        targets = []
+        for t in range(start, end):
+            self.now = t
+            current = self.rate.current_kbps
+            self.rr(loss=.04 if current >= limit_kbps else 0., sending_kbps=current * .75)
+            targets.append(self.rate.current_kbps)
+        return targets
+
+    def test_loss_rate_is_learned_from_delivery_and_probes_back_off(self):
+        targets = self.run_path(1, 900, 18000)
+        # First loss at 50 Mbit/s target, 25 delivered: the old controller
+        # then climbed x1.25 back through 18 Mbit/s every few seconds.
+        self.assertLessEqual(len(self.cuts), 8, self.cuts)
+        later = [c for c in self.cuts if c[0] > 60]
+        # Each loss at the same rate doubles the wait before the next probe.
+        self.assertTrue(all(b[0] - a[0] >= 30 for a, b in zip(later, later[1:])), self.cuts)
+        self.assertGreaterEqual(self.rate.loss_probe_backoff, 80)
+        # The probes approach the limit from below; the target spends most
+        # of the time just under it, not halved.
+        self.assertGreaterEqual(sorted(targets[60:])[len(targets[60:]) // 2], 14000)
+        self.assertLess(max(targets[60:]), 18000 * 1.06)
+
+    def test_a_better_path_is_found_again_by_the_probes(self):
+        self.run_path(1, 300, 18000)
+        learned = self.rate.loss_ceiling_kbps
+        self.assertIsNotNone(learned)
+        targets = self.run_path(300, 1500, 40000)
+        self.assertGreater(targets[-1], learned * 1.5)
+
+    def test_a_leaving_viewer_forgets_the_learned_rate(self):
+        self.run_path(1, 120, 18000)
+        self.assertIsNotNone(self.rate.loss_ceiling_kbps)
+        self.rate.remove('tv')
+        self.assertIsNone(self.rate.loss_ceiling_kbps)
+        self.assertEqual(self.rate.loss_probe_backoff, 10)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -281,6 +281,18 @@ _HEVC_PACKETIZER_INSTALLED = False
 _H264_PACKETIZER_INSTALLED = False
 
 
+# Loss-ceiling method of AdaptiveVideoRate: work at this share of the rate
+# delivered before a loss; probe above it in small steps; after each
+# confirming loss wait twice as long, from 10 s up to 5 min. A VA-API/QSV
+# encoder restarts (and sends an IDR) on each rate change, so the probes
+# are 10 s apart, not the few seconds a live-reconfigured encoder allows.
+LOSS_WORKING_SHARE = .9
+LOSS_PROBE_STEP = .05
+LOSS_PROBE_INTERVAL = 10.
+LOSS_PROBE_BACKOFF_MIN = 10.
+LOSS_PROBE_BACKOFF_MAX = 300.
+
+
 class _VideoPacer:
     """Per-peer token bucket, with backpressure and no extra media queue.
 
@@ -602,6 +614,16 @@ class AdaptiveVideoRate:
         self._probe_not_before = clock()
         self._packet_probe_backoff = 6.
         self._last_packet_probe = float('-inf')
+        # The rate where receivers last reported loss. It is learned from the
+        # rate actually delivered before that loss, not from the encoder
+        # target: a content-limited encoder sends far less than its target,
+        # so a target-based ceiling sits above the real limit and the
+        # controller keeps climbing back into the same loss. Below it the
+        # target grows in large steps; at it only in small probes, and each
+        # loss at the same rate doubles the wait before the next probe.
+        self.loss_ceiling_kbps: int | None = None
+        self.loss_probe_backoff = LOSS_PROBE_BACKOFF_MIN
+        self._loss_probe_not_before = float('-inf')
         self._receivers: dict[object, _ReceiverFeedback] = {}
         self._listeners: dict[object, Callable[[int], None]] = {}
         self._shared_kbps: dict[object, Callable[[], int]] = {}
@@ -617,6 +639,40 @@ class AdaptiveVideoRate:
         self._listeners.pop(peer, None)
         self._shared_kbps.pop(peer, None)
         self._receivers.pop(peer, None)
+        # A leaving viewer can take the slow route with it. The others
+        # relearn their own limit from their own reports.
+        self.loss_ceiling_kbps = None
+        self.loss_probe_backoff = LOSS_PROBE_BACKOFF_MIN
+        self._loss_probe_not_before = float('-inf')
+
+    def _delivered_kbps(self, state: _ReceiverFeedback, now: float) -> float:
+        """The rate this receiver actually got during the last second or so."""
+        if self._packet_fresh(state, now) and state.packet_delivery.valid and state.packet_delivery.kbps > 0:
+            return state.packet_delivery.kbps
+        return state.sending_kbps
+
+    def _learn_loss_ceiling(self, lossy: list[_ReceiverFeedback], now: float) -> int | None:
+        rates = [rate for rate in (self._delivered_kbps(s, now) for s in lossy) if rate > 0]
+        if not rates:
+            return None
+        previous = self.loss_ceiling_kbps
+        # Loss again at the remembered rate, or while probing above it,
+        # confirms it: probe less often. Loss well below it is a new
+        # situation (another route, another viewer): start probing soon.
+        if previous is not None and self.current_kbps >= previous * .95:
+            self.loss_probe_backoff = min(LOSS_PROBE_BACKOFF_MAX, self.loss_probe_backoff * 2)
+        else:
+            self.loss_probe_backoff = LOSS_PROBE_BACKOFF_MIN
+        learned = min(rates) * LOSS_WORKING_SHARE
+        if previous is not None and self.current_kbps > previous:
+            # The loss came with a small probe just above a target that had
+            # held without loss for a whole interval on this content: the
+            # limit is that probe, in target terms, and that evidence is
+            # better than the delivered share of a content-limited encoder.
+            learned = max(learned, self.current_kbps * LOSS_WORKING_SHARE)
+        self.loss_ceiling_kbps = max(500, int(learned))
+        self._loss_probe_not_before = now + self.loss_probe_backoff
+        return self.loss_ceiling_kbps
 
     def receiver_report(self, peer: object, report: object, rtt: float | None,
                         bytes_sent: int | None = None) -> None:
@@ -919,6 +975,11 @@ class AdaptiveVideoRate:
             # Consume each congestion report once. Repeated REMB packets must
             # not apply an old loss/RTT sample again while the path is draining.
             factor = .5 if max((s.loss for s in pending if now - s.loss_time < 6), default=0.) >= .12 else .75
+            lossy = [s for s in pending if now - s.loss_time < 6 and s.loss >= .03]
+            if lossy:
+                learned = self._learn_loss_ceiling(lossy, now)
+                if learned is not None:
+                    ceiling = min(ceiling, learned)
             for state in fresh:
                 if state in pending and self._presentation_queued(state, now):
                     # Video's receipts state only its own part of the path. Exact
@@ -950,7 +1011,23 @@ class AdaptiveVideoRate:
                 # limited path. Legacy viewers keep the previous ceiling.
                 if not self._delivery_fresh(state, now) and now - state.remb_time < 5:
                     ceiling = min(ceiling, max(500, int(state.remb * .9 / 1000)))
-            target = max(target, min(ceiling, target + max(250, int(target * .25))))
+            step = target + max(250, int(target * .25))
+            if self.loss_ceiling_kbps is not None:
+                if target < self.loss_ceiling_kbps:
+                    step = min(step, self.loss_ceiling_kbps)
+                    if step == self.loss_ceiling_kbps:
+                        # Hold the ceiling a full probe interval first.
+                        self._loss_probe_not_before = max(self._loss_probe_not_before,
+                                                          now + LOSS_PROBE_INTERVAL)
+                elif now >= self._loss_probe_not_before:
+                    # The current target held without loss: it is known to
+                    # work. Probe a little above it, then wait again.
+                    self.loss_ceiling_kbps = target
+                    step = target + max(250, int(target * LOSS_PROBE_STEP))
+                    self._loss_probe_not_before = now + LOSS_PROBE_INTERVAL
+                else:
+                    step = target
+            target = max(target, min(ceiling, step))
         target = max(500, min(self.maximum_kbps, target))
         if target == self.current_kbps:
             return
@@ -981,7 +1058,9 @@ class AdaptiveVideoRate:
             listener(target)
         print(f"qsm-direct-terminal: adaptive video bitrate_kbps={target} "
               f"maximum_kbps={self.maximum_kbps} receivers={len(fresh)} "
-              f"loss={loss:.4f} queued={int(queued)} remb_ceiling_kbps={ceiling}",
+              f"loss={loss:.4f} queued={int(queued)} remb_ceiling_kbps={ceiling} "
+              f"loss_ceiling_kbps={self.loss_ceiling_kbps or 0} "
+              f"loss_probe_backoff_s={self.loss_probe_backoff:.0f}",
               file=sys.stderr, flush=True)
 
 
