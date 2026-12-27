@@ -222,12 +222,14 @@ class SharedDisplayTests(unittest.TestCase):
 
     def test_settings_preserve_node_local_encoder_choices(self):
         f = self.policy / "321.conf"
-        f.write_text("QSM_DIRECT_ENCODER=h264_vaapi\nQSM_DIRECT_VAAPI_RENDER_NODE=/dev/dri/renderD129\n")
+        f.write_text("QSM_DIRECT_ENCODER=h264_vaapi\nQSM_DIRECT_VAAPI_RENDER_NODE=/dev/dri/renderD129\n"
+                     "QSM_DIRECT_SOUND_SOURCE=socket:/run/qdev-host/321-snd0/audio.sock\n")
         f.chmod(0o600)
         self.manager().webrtc_settings({"version": 2, "vmid": 321, "user": "u@pve",
                                         "settings": {"codec": "h264", "encoder": "hardware"}})
         self.assertIn("QSM_DIRECT_ENCODER=h264_vaapi\n", f.read_text())
         self.assertIn("QSM_DIRECT_VAAPI_RENDER_NODE=/dev/dri/renderD129\n", f.read_text())
+        self.assertIn("QSM_DIRECT_SOUND_SOURCE=socket:/run/qdev-host/321-snd0/audio.sock\n", f.read_text())
 
     def test_a_native_vm_never_provisions_a_package_owned_bus(self):
         with patch("extensions.direct_terminal.qsm_direct_terminal.DbusManager.ensure",

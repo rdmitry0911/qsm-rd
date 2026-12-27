@@ -52,6 +52,20 @@ class SoundSourceSettingTests(unittest.TestCase):
                                        "pulse:unix:/run/qsm-pve-direct/104/sound/native#qsm-104.monitor"}),
             ("pulse", "unix:/run/qsm-pve-direct/104/sound/native", "qsm-104.monitor"))
 
+    def test_the_vm_policy_file_accepts_the_key(self) -> None:
+        # The key is read from instances.d/<vmid>.conf: the loader must not refuse the whole policy for it
+        # (it did, on Vilnius 2026-12-25: "direct-terminal VM policy is invalid", no console for VM 104).
+        with tempfile.TemporaryDirectory() as directory:
+            policy = Path(directory) / "policy"
+            policy.mkdir()
+            conf = policy / "104.conf"
+            conf.write_text("QSM_DIRECT_CODEC=auto\nQSM_DIRECT_ENCODER_MODE=auto\nQSM_DIRECT_BITRATE_KBPS=50000\n"
+                            "QSM_DIRECT_SOUND_SOURCE=socket:/run/qdev-host/104-snd0/audio.sock\n")
+            conf.chmod(0o600)
+            values = terminal._load_instance(policy, 104, Path(directory) / "run")
+            self.assertEqual(terminal._vm_sound_source(values),
+                             ("socket", "/run/qdev-host/104-snd0/audio.sock", ""))
+
     def test_a_wrong_value_keeps_display_audio_and_says_why(self) -> None:
         for value in ("socket:relative/path", "pulse:unix:/x", "pulse:#src", "usb", "socket:/" + "x" * 120):
             err = io.StringIO()

@@ -276,14 +276,15 @@ class VmPolicyStore:
         temporary = self._directory / f".{vmid}.conf.tmp"
         lines = [f"QSM_DIRECT_QEMU_DBUS_ADDRESS={address}\n"] if address else []
         lines += [f"QSM_DIRECT_CODEC={codec}\n", f"QSM_DIRECT_ENCODER_MODE={encoder}\n", f"QSM_DIRECT_BITRATE_KBPS={bitrate}\n"]
-        # Keep administrator-pinned encoders and render nodes across a UI
-        # policy update. These are node-local choices, not browser fields.
+        # Keep administrator-pinned encoders, render nodes and the VM's sound
+        # source across a UI policy update. These are node-local choices, not
+        # browser fields.
         try:
             existing_lines = self._path(vmid).read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
             existing_lines = []
         for line in existing_lines:
-            if line.startswith(("QSM_DIRECT_ENCODER=", "QSM_DIRECT_VAAPI_RENDER_NODE=")):
+            if line.startswith(("QSM_DIRECT_ENCODER=", "QSM_DIRECT_VAAPI_RENDER_NODE=", "QSM_DIRECT_SOUND_SOURCE=")):
                 lines.append(line + "\n")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
