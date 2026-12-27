@@ -3206,6 +3206,11 @@
         mouseInputMode: MOUSE_INPUT_MODE.exact,
         modifierSwap: 'none',
         webOSDefaultsVersion: 0,
+        // The browser's deviceId of the microphone the console asks for;
+        // '' = the browser's default. A TV's default input can be a silent
+        // null source (LG webOS: "precord") while the real microphone is a
+        // separate input.
+        microphoneDevice: '',
         hostShortcuts: defaultShortcutRules(),
         clientShortcuts: defaultShortcutRules(true),
         modifierShortcutDefaultsVersion: 1,
@@ -3510,6 +3515,9 @@
                 settings.mouseInputMode = stored.mouseInputMode;
             }
             if (Object.values(MODIFIER_SWAP).includes(stored.modifierSwap)) { settings.modifierSwap = stored.modifierSwap; }
+            if (typeof stored.microphoneDevice === 'string' && stored.microphoneDevice.length <= 256) {
+                settings.microphoneDevice = stored.microphoneDevice;
+            }
             if (stored.webOSDefaultsVersion === WEBOS_DEFAULTS_VERSION) { settings.webOSDefaultsVersion = WEBOS_DEFAULTS_VERSION; }
             if (GUEST_SIZES.includes(stored.guestSize)) { settings.guestSize = stored.guestSize; }
             if (typeof stored.guestHiDpi === 'boolean') { settings.guestHiDpi = stored.guestHiDpi; }
@@ -5140,18 +5148,46 @@
                 status.textContent = gettext('This browser does not allow the microphone here (it needs HTTPS).');
                 return;
             }
+            // A TV browser may never settle the request (no permission prompt):
+            // say so instead of showing nothing.
+            status.textContent = gettext('Asking the browser for the microphone…');
+            // What the browser itself knows, for a request that never settles:
+            // its audio inputs (labels stay hidden before a grant) and the
+            // site's microphone permission.
+            let micFacts = '';
+            Promise.all([
+                media.enumerateDevices ? media.enumerateDevices().then((list) =>
+                    `inputs=${list.filter((device) => device.kind === 'audioinput').length}`, (error) => `inputs=${error && error.name}`) : 'inputs=?',
+                navigator.permissions?.query ? navigator.permissions.query({ name: 'microphone' }).then((state) =>
+                    `permission=${state.state}`, (error) => `permission=${error && error.name}`) : 'permission=?',
+            ]).then((facts) => { micFacts = facts.join(' '); if (!micStream) { status.textContent = `🎤 ${micFacts}: ${gettext('asking…')}`; } });
+            // The facts lead: a narrow toolbar cuts the end of the line.
+            const unanswered = popup.setTimeout(() => {
+                if (!micStream) { status.textContent = `🎤 ${micFacts || '-'}: ${gettext('no answer from the browser')}`; }
+            }, 10000);
             try {
-                const stream = await media.getUserMedia({
-                    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-                });
+                const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+                let stream;
+                try {
+                    stream = await media.getUserMedia({ audio: settings.microphoneDevice
+                        ? { ...audio, deviceId: { exact: settings.microphoneDevice } } : audio });
+                } catch (error) {
+                    // A chosen microphone that is gone falls back to the default.
+                    if (!settings.microphoneDevice || !['OverconstrainedError', 'NotFoundError'].includes(error && error.name)) { throw error; }
+                    stream = await media.getUserMedia({ audio });
+                }
+                refreshMicrophoneDevices();
+                popup.clearTimeout(unanswered);
                 if (closed) { stream.getTracks().forEach((track) => track.stop()); return; }
                 await micTransceiver.sender.replaceTrack(stream.getAudioTracks()[0] || null);
                 micStream = stream;
                 setMicLabel();
+                status.textContent = `${gettext('Microphone on:')} ${String(stream.getAudioTracks()[0]?.label || '?').slice(0, 60)}`;
             } catch (error) {
+                popup.clearTimeout(unanswered);
                 status.textContent = error && error.name === 'NotAllowedError'
                     ? gettext('Microphone access was denied by the browser.')
-                    : gettext('No microphone is available.');
+                    : `${gettext('No microphone is available.')} (${String(error && error.name || error).slice(0, 40)})`;
             }
         });
         // The embedded card console maximises within the page instead of going
@@ -5522,6 +5558,38 @@
         }
         modifierSwapInput.value = settings.modifierSwap;
         keyboardPolicyForm.append(modifierSwapLabel, modifierSwapInput);
+        const microphoneDeviceLabel = document.createElement('label');
+        microphoneDeviceLabel.textContent = gettext('Microphone');
+        const microphoneDeviceInput = document.createElement('select');
+        microphoneDeviceInput.id = 'qsm-direct-microphone-device';
+        microphoneDeviceInput.style.cssText = 'width:100%;box-sizing:border-box;padding:4px 6px';
+        microphoneDeviceLabel.htmlFor = microphoneDeviceInput.id;
+        // Names appear once the browser has allowed the microphone.
+        const refreshMicrophoneDevices = () => {
+            const media = navigator.mediaDevices;
+            const fill = (inputs) => {
+                microphoneDeviceInput.replaceChildren();
+                const choices = [['', gettext('Browser default')],
+                    ...inputs.filter((device) => device.deviceId && device.deviceId !== 'default')
+                        .map((device, index) => [device.deviceId, device.label || `${gettext('Microphone')} ${index + 1}`])];
+                if (settings.microphoneDevice && !choices.some(([id]) => id === settings.microphoneDevice)) {
+                    choices.push([settings.microphoneDevice, gettext('Chosen microphone (not present)')]);
+                }
+                for (const [value, text] of choices) {
+                    const option = document.createElement('option');
+                    option.value = value; option.textContent = text;
+                    microphoneDeviceInput.append(option);
+                }
+                microphoneDeviceInput.value = settings.microphoneDevice;
+            };
+            fill([]);
+            if (media && media.enumerateDevices) {
+                media.enumerateDevices().then((list) => fill(list.filter((device) => device.kind === 'audioinput')),
+                    () => undefined);
+            }
+        };
+        refreshMicrophoneDevices();
+        keyboardPolicyForm.append(microphoneDeviceLabel, microphoneDeviceInput);
         const keyInputModeHint = document.createElement('p');
         keyInputModeHint.style.cssText = 'margin:8px 0;color:#cbd5e1;line-height:1.35';
         keyInputModeHint.textContent = gettext('Exact typing sends each character/repeat as one complete action, so a delayed release cannot generate extra characters. Modifier chords still work. Use Physical holds or Raw input for games and shortcuts that require holding an ordinary key. Physical mode uses guest autorepeat, which can repeat during input delays. Raw input always uses physical holds.');
@@ -6723,6 +6791,7 @@
             settingsPanel.style.display = open ? 'block' : 'none';
             if (open) {
                 settingsPanel.scrollTop = 0;
+                refreshMicrophoneDevices();
                 captureKeyboardSettings.focus({ preventScroll: true });
                 revealToolbar();
                 loadVmMediaPolicy();
@@ -6756,6 +6825,21 @@
             releaseHeldInput();
             settings.keyboardPriority = value;
             clearShortcutEdit();
+            applyConsoleSettings();
+        });
+        microphoneDeviceInput.addEventListener('change', () => {
+            settings.microphoneDevice = microphoneDeviceInput.value;
+            applyConsoleSettings();
+            // A switched-on microphone moves to the new choice.
+            if (micStream) { stopMicrophone(); mic.click(); }
+        });
+        modifierSwapInput.addEventListener('change', () => {
+            if (!Object.values(MODIFIER_SWAP).includes(modifierSwapInput.value)) {
+                modifierSwapInput.value = settings.modifierSwap; return;
+            }
+            // Keys held under the old mapping are released under it.
+            releaseHeldInput();
+            settings.modifierSwap = modifierSwapInput.value;
             applyConsoleSettings();
         });
         keyInputModeInput.addEventListener('change', () => {

@@ -51,3 +51,17 @@ assert.equal(api.readConsoleSettings(null,true).modifierSwap,'alt-meta');
 assert.equal(api.readConsoleSettings(storage(JSON.stringify({modifierSwap:'evil',webOSDefaultsVersion:1}))).modifierSwap,'none');
 assert.ok(api.WEBOS_EDGE_SNAP_PX>=5&&api.WEBOS_EDGE_SNAP_PX<=12);
 console.log('webOS keys ok');
+{
+    // The chosen microphone survives a reload; anything that is not a short string is ignored.
+    const store = new Map();
+    const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+    const base = api.readConsoleSettings(storage, false);
+    assert.equal(base.microphoneDevice, '');
+    store.set(api.KEY, JSON.stringify({ ...base, microphoneDevice: 'abc123' }));
+    assert.equal(api.readConsoleSettings(storage, false).microphoneDevice, 'abc123');
+    for (const bad of [42, null, 'x'.repeat(257)]) {
+        store.set(api.KEY, JSON.stringify({ ...base, microphoneDevice: bad }));
+        assert.equal(api.readConsoleSettings(storage, false).microphoneDevice, '');
+    }
+    console.log('microphone device setting ok');
+}
