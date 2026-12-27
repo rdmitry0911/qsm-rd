@@ -51,7 +51,7 @@ const harness = (keyInputMode='guest-repeat', keyboardPriority='guest', platform
     const video = target(), kbInput = target(), document = target(), messages = [], actions = [];
     let open = true;
     const timers = new Map(); let nextTimer = 0;
-    const popup = {...target(),navigator:{platform},performance:{now:()=>1100},
+    const popup = {...target(),navigator:{platform, userAgent:''},performance:{now:()=>1100},
         setInterval:callback => {timers.set(++nextTimer, callback); return nextTimer;},
         clearInterval:id => timers.delete(id)};
     const state = make({video, kbInput, document, messages, actions, popup,
@@ -62,6 +62,7 @@ const harness = (keyInputMode='guest-repeat', keyboardPriority='guest', platform
     return {...state, video, kbInput, document, messages, actions,
         tick:() => {for (const callback of timers.values()) {callback();}},
         open:value => { open = value; },
+        setUserAgent:value => { popup.navigator.userAgent = value; },
         key(name, code = 'KeyA', extra = {}) {
             const event = {type:name, code, repeat:false, defaultPrevented:false,preventDefault() {this.defaultPrevented=true;},stopPropagation(){}, ...extra};
             if (name === 'keyup') { document.emit(name, event); }
@@ -411,3 +412,27 @@ for(const action of ['host','guest','release','fullscreen','toolbar']){
  assert.deepEqual(packets(h),[{op:'key_tap',key:56,modifiers:[]}],'an exact Guest modifier rule can opt into a standalone Alt tap');
 }
 console.log(`PASS: ${modifierCases} modifier-only routing cases, host-swallowed Tab, focus cleanup, exact guest actions, raw holds and clipboard`);
+{
+    // A webOS TV page stalls past 200 ms: it asks a bridge that offers a
+    // longer key lease for it; other clients and older bridges do not.
+    const tv = harness('guest-repeat', 'guest', 'Linux');
+    tv.acceptInputPolicy({version:1, lease_ms:200, lease_max_ms:1000, snapshot_ms:50});
+    tv.key('keydown', 'KeyA', {timeStamp:1000}); tv.tick();
+    assert.deepEqual(tv.messages.at(-1), {op:'input_state',keys:[30],buttons:[]}, 'generic clients keep 200 ms');
+}
+{
+    const run = (policy) => {
+        const h = harness('guest-repeat', 'guest', 'Linux');
+        h.setUserAgent('Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/151.0 Safari/537.36');
+        h.acceptInputPolicy(policy);
+        h.key('keydown', 'KeyA', {timeStamp:1000}); h.tick();
+        return h.messages.at(-1);
+    };
+    assert.deepEqual(run({version:1, lease_ms:200, lease_max_ms:1000, snapshot_ms:50}),
+        {op:'input_state',keys:[30],buttons:[],lease_ms:1000});
+    assert.deepEqual(run({version:1, lease_ms:200, lease_max_ms:5000, snapshot_ms:50}),
+        {op:'input_state',keys:[30],buttons:[],lease_ms:1000}, 'never more than 1 s');
+    assert.deepEqual(run({version:1, lease_ms:200, snapshot_ms:50}),
+        {op:'input_state',keys:[30],buttons:[]}, 'an older bridge gets no unknown field');
+}
+console.log('keyboard state webOS lease ok');

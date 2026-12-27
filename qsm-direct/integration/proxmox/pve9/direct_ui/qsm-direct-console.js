@@ -5016,9 +5016,12 @@
         };
         decodedPresenter.onDirectFailed = updateDecodedPresentation;
         document.addEventListener('visibilitychange', updateDecodedPresentation);
+        // Set once input state is negotiated (below); runs per presented frame.
+        let onVideoPresented = null;
         if (typeof video.requestVideoFrameCallback === 'function') {
             const presented = (_now, metadata) => {
                 if (closed) { return; }
+                if (onVideoPresented) { onVideoPresented(); }
                 noteVideoPicture();
                 const frameSupport = Number.isInteger(metadata.rtpTimestamp);
                 if (exactFrameSupport !== frameSupport) {
@@ -5983,7 +5986,7 @@
             }
             lines.push(`answer codec=${negotiatedVideoCodec || '?'}`);
             lines.push(`chan control=${control ? control.readyState : '-'} pointer=${pointer ? pointer.readyState : '-'}`);
-            lines.push(`input focus=${popup.document.activeElement === video} sent ptr=${diagPointerSent} btn=${diagButtonSent} key=${diagKeySent} last=${diagLastInput || '-'}`);
+            lines.push(`input focus=${popup.document.activeElement === video} sent ptr=${diagPointerSent} btn=${diagButtonSent} key=${diagKeySent} last=${diagLastInput || '-'} held-gap-max=${diagInputStateGapMaxMs}ms`);
             lines.push(`touch zoom=${diagZoom} cursor=${usingTouchInput ? 'overlay' : 'os'}`);
             lines.push('ptr ' + (diagLastPtr || '-'));
             // Render the basic lines NOW, before awaiting getStats(): if getStats
@@ -7210,9 +7213,31 @@
             }
             diagKeySent += 1; diagLastInput = 'key' + key + (down ? '↓' : '↑');
         };
+        // The bridge releases a held key or button when no snapshot renews it
+        // within 200 ms. A webOS TV's page fires the 50 ms timer about every
+        // 90 ms, with gaps past 200 ms, so a held key stopped repeating
+        // after 4-5 repeats. While something is held, every presented video
+        // frame also renews it.
+        let lastInputStateAt = -Infinity;
+        let diagInputStateGapMaxMs = 0;
+        // A webOS TV page stalls for up to 400 ms (measured 2026-12-26), past
+        // the bridge's 200 ms key lease; it asks for the bridge's longest
+        // lease instead. A late keyup can then repeat a key up to that long.
+        let inputLeaseRequestMs = null;
         const publishInputState = () => {
             if (!inputStateEnabled) { return; }
-            send({ op: 'input_state', keys: [...physicalHeldKeys], buttons: [...heldMouseButtons] });
+            const now = popup.performance.now();
+            if (Number.isFinite(lastInputStateAt) && (physicalHeldKeys.size || heldMouseButtons.size)) {
+                diagInputStateGapMaxMs = Math.max(diagInputStateGapMaxMs, Math.round(now - lastInputStateAt));
+            }
+            lastInputStateAt = now;
+            const snapshot = { op: 'input_state', keys: [...physicalHeldKeys], buttons: [...heldMouseButtons] };
+            if (inputLeaseRequestMs !== null) { snapshot.lease_ms = inputLeaseRequestMs; }
+            send(snapshot);
+        };
+        onVideoPresented = () => {
+            if (inputStateEnabled && (physicalHeldKeys.size || heldMouseButtons.size) &&
+                popup.performance.now() - lastInputStateAt >= 40) { publishInputState(); }
         };
         const acceptInputPolicy = (message) => {
             // Negotiate first: a new viewer must not send unknown operations
@@ -7222,6 +7247,9 @@
             inputStateEnabled = true;
             inputTapsEnabled = message.key_taps === true;
             inputMouseActionsEnabled = message.mouse_actions === true;
+            const leaseMaxMs = Number.isInteger(message.lease_max_ms) ? Math.min(message.lease_max_ms, 1000) : 0;
+            inputLeaseRequestMs = /\bWeb0S\b/.test(popup.navigator?.userAgent || '') && leaseMaxMs > message.lease_ms
+                ? leaseMaxMs : null;
             if (!inputMouseActionsEnabled) { mouseInputModeHint.textContent = gettext('Exact mouse clicks require an updated QSM host package; physical buttons are active.'); }
             if (!inputTapsEnabled && settings.keyInputMode === KEY_INPUT_MODE.typing) {
                 keyInputModeHint.textContent = gettext('Exact typing is unavailable on this server; physical input is active. Update the QSM host package and reopen this console.');

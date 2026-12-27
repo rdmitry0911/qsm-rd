@@ -129,6 +129,30 @@ class InputStateTests(unittest.TestCase):
         return [(round(t - 100, 3), p[INPUT_HEADER.size + 2]) for t, p in self.sent
                 if p[5] == INPUT_KEYBOARD]
 
+    def test_a_console_may_ask_for_a_longer_key_lease_within_the_ceiling(self):
+        # A webOS TV page stalls for up to 400 ms: its 200 ms leases expired
+        # under every held key. It asks for 1 s in its snapshots instead.
+        self.peer.handle(json.dumps(dict(op='input_state', keys=[], buttons=[], lease_ms=1000)))
+        self.assertEqual(self.peer.key_lease, 1.0)
+        self.key(self.peer, True)
+        self.clock += .45
+        self.peer.expire()
+        self.assertEqual(self.edges(), [(0, 1)], 'a 450 ms stall keeps the key held')
+        self.peer.handle(json.dumps(dict(op='input_state', keys=[30], buttons=[], lease_ms=1000)))
+        self.clock += .99
+        self.peer.expire()
+        self.assertEqual(len(self.edges()), 1)
+        self.clock += .02
+        self.peer.expire()
+        self.assertEqual(self.edges(), [(0, 1), (1.46, 0)], 'still bounded by the requested lease')
+        for bad in (199, 1001, 500.5, '1000', True):
+            with self.assertRaises(BridgeError):
+                self.peer.handle(json.dumps(dict(op='input_state', keys=[], buttons=[], lease_ms=bad)))
+        with self.assertRaises(BridgeError):
+            self.peer.handle(json.dumps(dict(op='input_state', keys=[], buttons=[], lease=1000)))
+        other = BrowserInputState(self.egress, now=lambda: self.clock)
+        self.assertEqual(other.key_lease, BrowserInputState.LEASE_SECONDS, 'the default stays 200 ms')
+
     def test_delayed_keyup_cannot_turn_a_tap_into_native_autorepeat(self):
         self.snapshot(self.peer)
         self.key(self.peer, True, client_time_ms=1000)

@@ -2615,9 +2615,15 @@ class BrowserInputState:
     A snapshot without the button still releases it at once. Expiry only
     releases; a stale snapshot can never manufacture a new press. Older
     clients retain edge-only operation.
+
+    A Console whose page stalls past 200 ms (a webOS TV: 400 ms main-thread
+    gaps, so every held key was released early and never repeated) asks for
+    a longer key lease, up to MAX_LEASE_SECONDS, in its snapshots
+    (``lease_ms``). The policy announces the ceiling as ``lease_max_ms``.
     """
 
     LEASE_SECONDS = 0.2
+    MAX_LEASE_SECONDS = 1.0
     BUTTON_LEASE_SECONDS = 2.0
     SNAPSHOT_SECONDS = 0.05
 
@@ -2629,6 +2635,7 @@ class BrowserInputState:
         self._buttons: dict[int, float] = {}
         self._press_times: dict[int, tuple[float, int | None]] = {}
         self.leased = False
+        self.key_lease = self.LEASE_SECONDS
         self.snapshots = 0
         self.expired_keys = 0
         self.expired_buttons = 0
@@ -2673,13 +2680,17 @@ class BrowserInputState:
         # renew an already expired press when the loop wakes up again.
         self.expire()
         if isinstance(value, dict) and value.get("op") == "input_state":
-            if set(value) != {"op", "keys", "buttons"}:
+            if set(value) - {"lease_ms"} != {"op", "keys", "buttons"}:
                 raise BridgeError("invalid browser input snapshot")
+            if "lease_ms" in value:
+                self.key_lease = UnixInputEgress._integer(
+                    value["lease_ms"], round(self.LEASE_SECONDS * 1000),
+                    round(self.MAX_LEASE_SECONDS * 1000)) / 1000
             keys = self._snapshot_items(value["keys"], 0, 65535)
             buttons = self._snapshot_items(value["buttons"], 1, 5)
             self.leased = True
             self.snapshots += 1
-            for opcode, held, reported, lease in ((INPUT_KEYBOARD, self._keys, keys, self.LEASE_SECONDS),
+            for opcode, held, reported, lease in ((INPUT_KEYBOARD, self._keys, keys, self.key_lease),
                                                    (INPUT_MOUSE_BUTTON, self._buttons, buttons,
                                                     self.BUTTON_LEASE_SECONDS)):
                 for key in list(held):
@@ -2758,7 +2769,7 @@ class BrowserInputState:
         else:
             return
         if down:
-            lease = self.LEASE_SECONDS if opcode == INPUT_KEYBOARD else self.BUTTON_LEASE_SECONDS
+            lease = self.key_lease if opcode == INPUT_KEYBOARD else self.BUTTON_LEASE_SECONDS
             held[key] = now + lease if self.leased else float("inf")
         else:
             held.pop(key, None)
@@ -3081,7 +3092,7 @@ class BrowserWebRtcBridge:
                   f"ui_overflows={self._ui_peer.overflows} ui_flow_lost={self._ui_peer.flow.lost} "
                   f"ui_stream={self._ui_peer.stream_bytes} ui_window={self._ui_peer.flow.window} ui_rate={int(self._ui_peer.flow.rate)} "
                   f"ui_capacity={self._ui_peer.capacity_sent} regions={int(self._regions_eligible)} "
-                  f"input_leased={int(self._input_state.leased)} input_snapshots={self._input_state.snapshots} "
+                  f"input_leased={int(self._input_state.leased)} input_key_lease_ms={round(self._input_state.key_lease * 1000)} input_snapshots={self._input_state.snapshots} "
                   f"input_expired_keys={self._input_state.expired_keys} "
                   f"input_hold_max_ms={self._input_state.max_hold_ms} "
                   f"input_client_hold_max_ms={self._input_state.max_client_hold_ms} "
@@ -3343,6 +3354,7 @@ class BrowserWebRtcBridge:
                         "key_taps": True,
                         "mouse_actions": True,
                         "lease_ms": round(BrowserInputState.LEASE_SECONDS * 1000),
+                        "lease_max_ms": round(BrowserInputState.MAX_LEASE_SECONDS * 1000),
                         "snapshot_ms": round(BrowserInputState.SNAPSHOT_SECONDS * 1000)}))
                     # Proves to the signal service which console a file session belongs to.
                     if self._file_token is not None:
