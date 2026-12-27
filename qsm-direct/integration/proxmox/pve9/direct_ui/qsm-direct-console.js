@@ -3472,6 +3472,59 @@
 
     // Standard receiver target is in milliseconds; the older Chromium hint
     // uses seconds. This is a target: the browser can enforce a larger floor.
+    // A TV browser (LG webOS Chromium) runs the console window and the Proxmox
+    // page that opened it on one main thread.  The page's auto-refreshing
+    // stores (the VM's status every second, its graph, the task list, the
+    // resource tree) each relayout ExtJS panels: on the TV every refresh took
+    // 200-320 ms of that thread, about once a second, and in those moments the
+    // console handled neither input nor frames (windows dragged in steps).
+    // While a console is in full screen (any browser) or open on a webOS TV,
+    // the page's refreshes pause; they resume when the last such console
+    // leaves full screen or closes.  Stores created meanwhile run as usual.
+    const pageRefreshPause = (() => {
+        let holders = 0;
+        let paused = [];
+        const runningStores = () => {
+            const found = new Set();
+            const add = (store) => {
+                if (store && typeof store.stopUpdate === 'function' &&
+                    typeof store.getIsStopped === 'function' && !store.isDestroyed) { found.add(store); }
+            };
+            const ext = window.Ext;
+            if (!ext) { return []; }
+            try { ext.data.StoreManager.each(add); } catch (_error) { /* Components below still count. */ }
+            try { add(window.PVE && window.PVE.data && window.PVE.data.ResourceStore); } catch (_error) { /* none */ }
+            try {
+                for (const component of ext.ComponentQuery.query('*')) {
+                    for (const key of ['rstore', 'store', 'statusStore', 'rrdstore']) {
+                        const store = component[key];
+                        add(store);
+                        if (store) { add(store.rstore); }
+                    }
+                }
+            } catch (_error) { /* A page without ExtJS components has nothing to pause. */ }
+            return [...found].filter(store => !store.getIsStopped());
+        };
+        return {
+            hold() {
+                holders += 1;
+                if (holders !== 1) { return; }
+                paused = runningStores();
+                for (const store of paused) { store.stopUpdate(); }
+            },
+            release() {
+                if (holders === 0) { return; }
+                holders -= 1;
+                if (holders !== 0) { return; }
+                for (const store of paused) {
+                    if (!store.isDestroyed && store.getIsStopped()) { store.startUpdate(); }
+                }
+                paused = [];
+            },
+            get pausedCount() { return paused.length; },
+        };
+    })();
+
     const applyReceiverPlayoutDelay = (receiver, milliseconds) => {
         if (!receiver) { return; }
         if ('jitterBufferTarget' in receiver) {
@@ -4743,6 +4796,31 @@
         const webOSClient = /\bWeb0S\b/.test(String((popup.navigator && popup.navigator.userAgent) || ''));
         const settings = readConsoleSettings(browserStorage, webOSClient);
         setModifierSwap(settings.modifierSwap);
+        // The Proxmox page's refreshes pause while this console is in full
+        // screen in any browser, and for the whole session on a webOS TV
+        // (always full screen, one main thread for both).  Released by
+        // close(), and also when the window goes away before the console
+        // finished starting (close() may not exist yet then).
+        let pageRefreshHeld = false;
+        let pageRefreshEnded = false;
+        let pageRefreshWatcher = null;
+        const updatePageRefresh = () => {
+            const wanted = !pageRefreshEnded && ((webOSClient && !embedded) || Boolean(document.fullscreenElement));
+            if (wanted === pageRefreshHeld) { return; }
+            pageRefreshHeld = wanted;
+            if (wanted) { pageRefreshPause.hold(); } else { pageRefreshPause.release(); }
+        };
+        const releasePageRefresh = () => {
+            pageRefreshEnded = true;
+            if (pageRefreshWatcher !== null) { window.clearInterval(pageRefreshWatcher); pageRefreshWatcher = null; }
+            updatePageRefresh();
+        };
+        updatePageRefresh();
+        document.addEventListener('fullscreenchange', updatePageRefresh);
+        try { popup.addEventListener('pagehide', releasePageRefresh, { once: true }); } catch (_error) { /* watcher */ }
+        if (!embedded) {
+            pageRefreshWatcher = window.setInterval(() => { if (popup.closed) { releasePageRefresh(); } }, 1000);
+        }
         // A browser can die on a CSS cursor picture: LG webOS Chromium
         // (github.com/sarahahzub/WebOS-Chromium) stops with SIGTRAP, a CHECK
         // in its browser process, at the first pointer move over any cursor
@@ -7519,6 +7597,7 @@
             receiveFeedback.close();
             releaseHeldInput();
             closed = true;
+            releasePageRefresh();
             cursorPictureTrial.end();
             releaseGuestKeyboardLock();
             inputStateEnabled = false;
