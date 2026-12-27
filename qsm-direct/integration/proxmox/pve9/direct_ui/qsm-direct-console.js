@@ -56,6 +56,11 @@
         client: 'client-first',
     });
     const KEY_INPUT_MODE = Object.freeze({ typing: 'client-repeat', physical: 'guest-repeat' });
+    // Alt and Win/Command as pressed, or exchanged on their way to the guest.
+    const MODIFIER_SWAP = Object.freeze({ none: 'none', altMeta: 'alt-meta' });
+    // An LG webOS TV keeps Win (its Home) and sends no key repeats, so its
+    // console starts from its own defaults; see applyWebOSDefaults.
+    const WEBOS_DEFAULTS_VERSION = 1;
     const MOUSE_INPUT_MODE = Object.freeze({ exact: 'exact-clicks', physical: 'physical-buttons' });
     const CONSOLE_SETTING_SCHEMA = Object.freeze({
         toolbarNearbyPx: { defaultValue: 36, minimum: 0, maximum: 240 },
@@ -3199,6 +3204,8 @@
         keyboardPriority: KEYBOARD_PRIORITY.guest,
         keyInputMode: KEY_INPUT_MODE.typing,
         mouseInputMode: MOUSE_INPUT_MODE.exact,
+        modifierSwap: 'none',
+        webOSDefaultsVersion: 0,
         hostShortcuts: defaultShortcutRules(),
         clientShortcuts: defaultShortcutRules(true),
         modifierShortcutDefaultsVersion: 1,
@@ -3471,7 +3478,12 @@
             catch (_error) { /* A receiver can reject an unsupported target. */ }
         }
     };
-    const readConsoleSettings = (storage) => {
+    const readConsoleSettings = (storage, webOS = false) => {
+        const settings = readStoredConsoleSettings(storage);
+        if (webOS && settings.webOSDefaultsVersion !== WEBOS_DEFAULTS_VERSION) { applyWebOSDefaults(settings); }
+        return settings;
+    };
+    const readStoredConsoleSettings = (storage) => {
         const settings = defaultConsoleSettings();
         try {
             if (!storage) { return settings; }
@@ -3497,6 +3509,8 @@
             if (Object.values(MOUSE_INPUT_MODE).includes(stored.mouseInputMode)) {
                 settings.mouseInputMode = stored.mouseInputMode;
             }
+            if (Object.values(MODIFIER_SWAP).includes(stored.modifierSwap)) { settings.modifierSwap = stored.modifierSwap; }
+            if (stored.webOSDefaultsVersion === WEBOS_DEFAULTS_VERSION) { settings.webOSDefaultsVersion = WEBOS_DEFAULTS_VERSION; }
             if (GUEST_SIZES.includes(stored.guestSize)) { settings.guestSize = stored.guestSize; }
             if (typeof stored.guestHiDpi === 'boolean') { settings.guestHiDpi = stored.guestHiDpi; }
             if (GUEST_CURSOR_MODES.includes(stored.guestCursor)) { settings.guestCursor = stored.guestCursor; }
@@ -3524,6 +3538,8 @@
     // stay the browser's Back. Returns a keydown/keyup handler that tells
     // whether it took the event.
     const WEBOS_BACK_CLICK_MS = 30;
+    // CSS pixels from the picture's edge within which a webOS pointer is at it.
+    const WEBOS_EDGE_SNAP_PX = 8;
     const createWebOSBackClick = ({ active, now, click, escape }) => {
         let down = null;
         return (event) => {
@@ -4363,6 +4379,14 @@
         Insert: 0xd2, Delete: 0xd3, Home: 0xc7, End: 0xcf, PageUp: 0xc9, PageDown: 0xd1,
         ArrowUp: 0xc8, ArrowLeft: 0xcb, ArrowRight: 0xcd, ArrowDown: 0xd0,
     };
+    // The console's Alt/Win exchange (settings.modifierSwap), applied to every
+    // key and modifier flag the guest receives. AltGraph stays the layout's
+    // right Alt: it types characters rather than acting as a modifier.
+    let modifierSwapActive = false;
+    const setModifierSwap = (value) => { modifierSwapActive = value === MODIFIER_SWAP.altMeta; };
+    const SWAPPED_MODIFIER_KEYS = Object.freeze({ 56: 0xdb, 0xdb: 56, 0xb8: 0xdc, 0xdc: 0xb8 });
+    const swapModifierKey = (key) => modifierSwapActive && Object.hasOwn(SWAPPED_MODIFIER_KEYS, key)
+        ? SWAPPED_MODIFIER_KEYS[key] : key;
     const qemuKey = (event, raw = false) => {
         // Keep printable keys physical for the guest layout, but modifiers
         // must follow the host's logical remapping (e.g. macOS Option/Command
@@ -4371,10 +4395,11 @@
             const modifiers = { Control: [29, 0x9d], Alt: [56, 0xb8],
                 Meta: [0xdb, 0xdc], OS: [0xdb, 0xdc], Shift: [42, 54] };
             const pair = modifiers[event.key];
-            if (pair) { return pair[event.location === 2 || /Right$/.test(event.code) ? 1 : 0]; }
+            if (pair) { return swapModifierKey(pair[event.location === 2 || /Right$/.test(event.code) ? 1 : 0]); }
             if (event.key === 'AltGraph') { return 0xb8; }
         }
-        return scanCodes[event.code] || extendedScanCodes[event.code] || null;
+        const key = scanCodes[event.code] || extendedScanCodes[event.code] || null;
+        return key === null ? null : swapModifierKey(key);
     };
     const SHORTCUT_ACTIONS = Object.freeze(['host', 'guest', 'release', 'fullscreen', 'toolbar']);
     const SHORTCUT_MODIFIERS = Object.freeze(['Ctrl', 'Alt', 'Shift', 'Meta']);
@@ -4409,8 +4434,9 @@
     const shortcutFromEvent = (event) => {
         if (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) { return null; }
         const modifier = shortcutModifierName(qemuKey(event));
-        return parseShortcut([...new Set([event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift',
-            event.metaKey && 'Meta', modifier].filter(Boolean)), ...(!modifier ? [event.code] : [])].filter(Boolean).join('+'));
+        const [alt, meta] = modifierSwapActive ? ['Meta', 'Alt'] : ['Alt', 'Meta'];
+        return parseShortcut([...new Set([event.ctrlKey && 'Ctrl', event.altKey && alt, event.shiftKey && 'Shift',
+            event.metaKey && meta, modifier].filter(Boolean)), ...(!modifier ? [event.code] : [])].filter(Boolean).join('+'));
     };
     const normalizeShortcutRules = (value) => {
         if (!Array.isArray(value) || value.length > 128) { return null; }
@@ -4452,6 +4478,19 @@
         // Defaults are canonical, deduplicated independently of UI labels.
         return [...new Map(rules.map(rule => [parseShortcut(rule.shortcut),
             { shortcut: parseShortcut(rule.shortcut), action: rule.action }])).values()];
+    };
+    // webOS: the TV takes Win as its Home and sends no key repeats, so Alt is
+    // the guest's Win/Command, keys are held in the guest (which repeats
+    // them), and no combination stays with the TV: leaving is by mouse.
+    const applyWebOSDefaults = (settings) => {
+        const releaseOnly = () => defaultShortcutRules().filter(rule => rule.action === 'release');
+        settings.keyboardPriority = KEYBOARD_PRIORITY.guest;
+        settings.keyInputMode = KEY_INPUT_MODE.physical;
+        settings.modifierSwap = MODIFIER_SWAP.altMeta;
+        settings.hostShortcuts = releaseOnly();
+        settings.clientShortcuts = releaseOnly();
+        settings.webOSDefaultsVersion = WEBOS_DEFAULTS_VERSION;
+        return settings;
     };
     const shortcutRulesForSettings = (settings) => settings.keyboardPriority === KEYBOARD_PRIORITY.client
         ? settings.clientShortcuts || defaultShortcutRules(true) : settings.hostShortcuts || defaultShortcutRules();
@@ -4693,7 +4732,9 @@
         }
         let browserStorage = null;
         try { browserStorage = popup.localStorage; } catch (_error) { /* Defaults remain available. */ }
-        const settings = readConsoleSettings(browserStorage);
+        const webOSClient = /\bWeb0S\b/.test(String((popup.navigator && popup.navigator.userAgent) || ''));
+        const settings = readConsoleSettings(browserStorage, webOSClient);
+        setModifierSwap(settings.modifierSwap);
         // A browser can die on a CSS cursor picture: LG webOS Chromium
         // (github.com/sarahahzub/WebOS-Chromium) stops with SIGTRAP, a CHECK
         // in its browser process, at the first pointer move over any cursor
@@ -5462,6 +5503,22 @@
         keyInputModeInput.disabled = settings.keyboardPriority === KEYBOARD_PRIORITY.raw;
         if (keyInputModeInput.disabled) { keyInputModeInput.value = KEY_INPUT_MODE.physical; }
         keyboardPolicyForm.append(keyInputModeLabel, keyInputModeInput);
+        const modifierSwapLabel = document.createElement('label');
+        modifierSwapLabel.textContent = gettext('Alt and Win/Command');
+        const modifierSwapInput = document.createElement('select');
+        modifierSwapInput.id = 'qsm-direct-modifier-swap';
+        modifierSwapInput.style.cssText = 'width:100%;box-sizing:border-box;padding:4px 6px';
+        modifierSwapLabel.htmlFor = modifierSwapInput.id;
+        for (const [value, text] of [
+            [MODIFIER_SWAP.none, gettext('As pressed')],
+            [MODIFIER_SWAP.altMeta, gettext('Swapped — Alt sends Win/Command')],
+        ]) {
+            const option = document.createElement('option');
+            option.value = value; option.textContent = text;
+            modifierSwapInput.append(option);
+        }
+        modifierSwapInput.value = settings.modifierSwap;
+        keyboardPolicyForm.append(modifierSwapLabel, modifierSwapInput);
         const keyInputModeHint = document.createElement('p');
         keyInputModeHint.style.cssText = 'margin:8px 0;color:#cbd5e1;line-height:1.35';
         keyInputModeHint.textContent = gettext('Exact typing sends each character/repeat as one complete action, so a delayed release cannot generate extra characters. Modifier chords still work. Use Physical holds or Raw input for games and shortcuts that require holding an ordinary key. Physical mode uses guest autorepeat, which can repeat during input delays. Raw input always uses physical holds.');
@@ -6629,6 +6686,8 @@
             control.send(JSON.stringify({ op, request_id: requestId, ...fields }));
         });
         const applyConsoleSettings = () => {
+            setModifierSwap(settings.modifierSwap);
+            modifierSwapInput.value = settings.modifierSwap;
             writeConsoleSettings(browserStorage, settings);
             updateExactPreference();
             refreshShortcutEditor();
@@ -6724,6 +6783,7 @@
             releaseHeldInput();
             const guestSize = `${settings.guestSize}/${settings.guestHiDpi}`;
             Object.assign(settings, defaultConsoleSettings());
+            if (webOSClient) { applyWebOSDefaults(settings); }
             clearShortcutEdit();
             for (const [name, input] of settingInputs) { input.value = String(settings[name]); }
             keyboardPriorityInput.value = settings.keyboardPriority;
@@ -7016,8 +7076,10 @@
             const result = [...physicalHeldKeys, ...deferredModifiers.keys()].filter(key => [29, 42, 54, 56, 0x9d, 0xb8, 0xdb, 0xdc].includes(key));
             if (event) {
                 const altGraph = typeof event.getModifierState === 'function' && event.getModifierState('AltGraph');
+                const [altGroup, metaGroup] = settings.modifierSwap === 'alt-meta' && !altGraph
+                    ? [[0xdb, 0xdc], [56, 0xb8]] : [[56, 0xb8], [0xdb, 0xdc]];
                 for (const [flag, group] of [['ctrlKey', [29, 0x9d]], ['shiftKey', [42, 54]],
-                    ['altKey', [56, 0xb8]], ['metaKey', [0xdb, 0xdc]]]) {
+                    ['altKey', altGroup], ['metaKey', metaGroup]]) {
                     const active = flag === 'altKey' && altGraph ? true : event[flag];
                     if (active === false) {
                         for (let i = result.length - 1; i >= 0; --i) {
@@ -7921,8 +7983,18 @@
                 // screen -> local viewport coordinates the letterbox math uses.
                 const localX = (event.clientX - zoomTx) / zoomScale;
                 const localY = (event.clientY - zoomTy) / zoomScale;
-                const gx = Math.max(0, Math.min(sourceWidth - 1, Math.floor((localX - contentLeft) / scale)));
-                const gy = Math.max(0, Math.min(sourceHeight - 1, Math.floor((localY - contentTop) / scale)));
+                let gx = Math.max(0, Math.min(sourceWidth - 1, Math.floor((localX - contentLeft) / scale)));
+                let gy = Math.max(0, Math.min(sourceHeight - 1, Math.floor((localY - contentTop) / scale)));
+                // A webOS TV's pointer stops ~4 px short of the screen's right
+                // and bottom edges (LG OLED42C51LA, 2026-12-26): snap the last
+                // few to the edge pixel so the guest's hot corners are reached.
+                if (webOSClient) {
+                    const edgeX = (localX - contentLeft) / (sourceWidth * scale);
+                    const edgeY = (localY - contentTop) / (sourceHeight * scale);
+                    const snapX = WEBOS_EDGE_SNAP_PX / (sourceWidth * scale), snapY = WEBOS_EDGE_SNAP_PX / (sourceHeight * scale);
+                    if (edgeX >= 1 - snapX) { gx = sourceWidth - 1; } else if (edgeX <= snapX) { gx = 0; }
+                    if (edgeY >= 1 - snapY) { gy = sourceHeight - 1; } else if (edgeY <= snapY) { gy = 0; }
+                }
                 lastSentGuestX = gx; lastSentGuestY = gy;
                 diagLastPtr = `client=${Math.round(event.clientX)},${Math.round(event.clientY)} view=${Math.round(viewW)}x${Math.round(viewH)} zoom=${zoomScale.toFixed(2)} src=${sourceWidth}x${sourceHeight} scale=${scale.toFixed(3)} -> guest=${gx},${gy}`;
                 // Refresh the panel immediately (its synchronous part runs before
