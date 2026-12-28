@@ -397,9 +397,10 @@ MAX_PRESETS_FILE_BYTES = 256 * 1024
 
 
 class PresetStore:
-    """Per-user console-settings presets, kept in the cluster filesystem so they
-    follow the user to any node and any client device (the TV, a laptop, a
-    remote session).  A preset's settings object is stored opaque within strict
+    """Per-user console-settings presets, kept on the node beside the per-guest
+    policy stores so they are offered on any device that reaches this node's
+    consoles (the TV, a laptop, a remote session).  A preset's settings object
+    is stored opaque within strict
     size limits: the console re-validates every field against its own schema
     when it loads one, so the server neither models nor ages with that schema.
     Presets are keyed by the PVE username the ticket confirms; no VM is
@@ -899,9 +900,10 @@ def main(argv: list[str] | None = None) -> int:
                         default=Path("/etc/qsm-pve-direct/instances.d"))
     parser.add_argument("--container-instance-directory", type=Path,
                         default=Path("/etc/qsm-pve-direct/containers.d"))
-    # The cluster filesystem, so a user's presets reach them on any node.
+    # Node-local, beside the per-guest policy stores; offered on any device
+    # that reaches this node's consoles.
     parser.add_argument("--preset-directory", type=Path,
-                        default=Path("/etc/pve/qsm-direct-presets"))
+                        default=Path("/etc/qsm-pve-direct/presets.d"))
     parser.add_argument("--local-node", default=None)
     arguments = parser.parse_args(argv)
     try:

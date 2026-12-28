@@ -3,7 +3,7 @@ set -e
 case "${1:-}" in
     configure)
         install -d -o root -g root -m 0700 /etc/qsm-pve-direct
-        install -d -o root -g root -m 0750 /etc/qsm-pve-direct/instances.d /etc/qsm-pve-direct/containers.d
+        install -d -o root -g root -m 0750 /etc/qsm-pve-direct/instances.d /etc/qsm-pve-direct/containers.d /etc/qsm-pve-direct/presets.d
         install -d -o root -g root -m 0700 /run/qsm-pve-direct
         # The page injector this package used to ship is retired (pve-ui-overlays
         # renders the page now). dpkg removes only the files it shipped, so drop
