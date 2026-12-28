@@ -3228,9 +3228,11 @@
     // media policy). `label` is a gettext source string, the UI translates it.
     const BUILTIN_PRESETS = Object.freeze([
         { id: 'tv-4k-lan', label: 'TV 4K, local network',
-            settings: { guestSize: '3840x2160', guestHiDpi: true, targetFps: 60, playoutDelayMs: 0, guestCursor: 'auto' } },
+            settings: { guestSize: '3840x2160', guestHiDpi: true, targetFps: 60, playoutDelayMs: 0,
+                guestCursor: 'picture', exactUi: false, exactUiPreferenceSet: true } },
         { id: 'tv-1080-lan', label: 'TV as a 1080p monitor, local network',
-            settings: { guestSize: '1920x1080', guestHiDpi: true, targetFps: 60, playoutDelayMs: 0, guestCursor: 'auto' } },
+            settings: { guestSize: '1920x1080', guestHiDpi: true, targetFps: 60, playoutDelayMs: 0,
+                guestCursor: 'picture', exactUi: false, exactUiPreferenceSet: true } },
         { id: 'remote-medium', label: 'Remote server, medium link',
             settings: { guestSize: '1920x1080', guestHiDpi: false, targetFps: 30, playoutDelayMs: 150, guestCursor: 'drawn' } },
         { id: 'laptop-window-lan', label: 'Laptop or window, local network',
@@ -7047,7 +7049,12 @@
         const applyPresetSettings = (stored) => {
             releaseHeldInput();
             const shape = `${settings.guestSize}/${settings.guestHiDpi}`;
-            Object.assign(settings, sanitizeConsoleSettings(stored, defaultConsoleSettings()));
+            // Overlay the preset onto the settings in effect, not onto the
+            // defaults: a "Save current" snapshot carries every field and so
+            // replaces them all, while a built-in sample lists only the few it
+            // means to change and leaves the rest (Exact UI, input modes,
+            // shortcuts) as the user has them.
+            Object.assign(settings, sanitizeConsoleSettings(stored, captureCurrentSettings()));
             clearShortcutEdit();
             for (const [name, input] of settingInputs) { input.value = String(settings[name]); }
             keyboardPriorityInput.value = settings.keyboardPriority;
