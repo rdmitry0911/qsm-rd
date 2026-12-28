@@ -72,6 +72,8 @@ _CODEC = re.compile(r"\A(?:auto|h264|hevc)\Z")
 _ENCODER = re.compile(r"\A(?:auto|hardware|software)\Z")
 _ROUTE = re.compile(
     r"\A/nodes/(?P<node>[^/]+)/(?P<kind>qemu|lxc)/(?P<vmid>[0-9]+)/(?P<action>qsm-direct|qsm-direct-settings|qsm-direct-ice|qsm-direct-files)\Z")
+# Per-user console-settings presets: a node-level resource, not tied to a VM.
+_PRESET_ROUTE = re.compile(r"\A/nodes/(?P<node>[^/]+)/qsm-direct-presets\Z")
 
 
 class SignalError(Exception):
@@ -131,6 +133,30 @@ class PveAuthority:
                 body = json.loads(response.read(MAX_BODY_BYTES).decode("utf-8"))
         except urllib.error.HTTPError as error:
             # 401 from PVE means the ticket is invalid or lacks the privilege.
+            raise SignalError(401, "authentication failure") from error
+        except (OSError, ValueError) as error:
+            raise SignalError(502, "authority unavailable") from error
+        data = body.get("data") if isinstance(body, dict) else None
+        confirmed = data.get("username") if isinstance(data, dict) else None
+        if not isinstance(confirmed, str) or not _USER.fullmatch(confirmed):
+            raise SignalError(401, "authentication failure")
+        return confirmed
+
+    def authenticate(self, username: str, ticket: str) -> str:
+        """Confirm the ticket and return the username PVE vouches for, with no
+        ACL check.  Used for per-user data (the console-settings presets) that
+        is tied to the login, not to any VM: the same /access/ticket endpoint,
+        asked without a ``path``/``privs``, re-verifies the ticket and echoes
+        the user it belongs to."""
+        if not _USER.fullmatch(username) or not (1 <= len(ticket) <= MAX_TICKET_BYTES):
+            raise SignalError(401, "authentication failure")
+        form = urllib.parse.urlencode({"username": username, "password": ticket}).encode("ascii")
+        request = urllib.request.Request(self._ticket_url, data=form, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS,
+                                        context=self._context) as response:
+                body = json.loads(response.read(MAX_BODY_BYTES).decode("utf-8"))
+        except urllib.error.HTTPError as error:
             raise SignalError(401, "authentication failure") from error
         except (OSError, ValueError) as error:
             raise SignalError(502, "authority unavailable") from error
@@ -364,15 +390,125 @@ class ContainerPolicyStore(VmPolicyStore):
         return {"codec": codec, "encoder": encoder, "bitrate": bitrate}
 
 
+_PRESET_NAME = re.compile(r"\A[^\x00-\x1f/\\]{1,64}\Z")
+MAX_PRESETS = 50
+MAX_PRESET_BYTES = 8192
+MAX_PRESETS_FILE_BYTES = 256 * 1024
+
+
+class PresetStore:
+    """Per-user console-settings presets, kept in the cluster filesystem so they
+    follow the user to any node and any client device (the TV, a laptop, a
+    remote session).  A preset's settings object is stored opaque within strict
+    size limits: the console re-validates every field against its own schema
+    when it loads one, so the server neither models nor ages with that schema.
+    Presets are keyed by the PVE username the ticket confirms; no VM is
+    involved, so no VM ACL is checked."""
+
+    def __init__(self, directory: Path) -> None:
+        self._directory = directory
+        self._lock = threading.Lock()
+
+    def _path(self, user: str) -> Path:
+        # ``user`` matched _USER: no slash, backslash or control byte, so it is
+        # a single safe path component.
+        return self._directory / f"{user}.json"
+
+    def _load(self, user: str) -> dict[str, Any]:
+        path = self._path(user)
+        try:
+            stat = path.lstat()
+        except FileNotFoundError:
+            return {}
+        except OSError as error:
+            raise SignalError(503, "presets unavailable") from error
+        if not path.is_file() or stat.st_uid not in (0, os.geteuid()) or \
+                (stat.st_mode & 0o022) or stat.st_size > MAX_PRESETS_FILE_BYTES:
+            raise SignalError(503, "presets unavailable")
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise SignalError(503, "presets unavailable") from error
+        stored = value.get("presets") if isinstance(value, dict) else None
+        if not isinstance(stored, dict):
+            raise SignalError(503, "presets unavailable")
+        # Keep only well-formed entries, so a hand-edited file never breaks a
+        # client; insertion order (a dict's) is the list order the client sees.
+        clean: dict[str, Any] = {}
+        for name, settings in stored.items():
+            if isinstance(name, str) and _PRESET_NAME.fullmatch(name) and isinstance(settings, dict):
+                clean[name] = settings
+        return clean
+
+    @staticmethod
+    def _as_list(presets: dict[str, Any]) -> dict[str, Any]:
+        return {"presets": [{"name": name, "settings": settings}
+                            for name, settings in presets.items()]}
+
+    def list(self, user: str) -> dict[str, Any]:
+        with self._lock:
+            return self._as_list(self._load(user))
+
+    def save(self, user: str, name: Any, settings: Any) -> dict[str, Any]:
+        if not isinstance(name, str) or not _PRESET_NAME.fullmatch(name):
+            raise SignalError(400, "invalid preset name")
+        if not isinstance(settings, dict):
+            raise SignalError(400, "invalid preset")
+        try:
+            encoded = json.dumps(settings, separators=(",", ":"), ensure_ascii=False)
+        except (TypeError, ValueError) as error:
+            raise SignalError(400, "invalid preset") from error
+        if len(encoded.encode("utf-8")) > MAX_PRESET_BYTES:
+            raise SignalError(413, "preset too large")
+        with self._lock:
+            presets = self._load(user)
+            if name not in presets and len(presets) >= MAX_PRESETS:
+                raise SignalError(409, "too many presets")
+            presets[name] = settings
+            self._store(user, presets)
+            return self._as_list(presets)
+
+    def delete(self, user: str, name: Any) -> dict[str, Any]:
+        if not isinstance(name, str) or not _PRESET_NAME.fullmatch(name):
+            raise SignalError(400, "invalid preset name")
+        with self._lock:
+            presets = self._load(user)
+            presets.pop(name, None)
+            self._store(user, presets)
+            return self._as_list(presets)
+
+    def _store(self, user: str, presets: dict[str, Any]) -> None:
+        if not self._directory.is_dir() or self._directory.stat().st_uid not in (0, os.geteuid()):
+            raise SignalError(503, "presets unavailable")
+        body = json.dumps({"version": 1, "presets": presets},
+                          separators=(",", ":"), ensure_ascii=False)
+        if len(body.encode("utf-8")) > MAX_PRESETS_FILE_BYTES:
+            raise SignalError(413, "preset too large")
+        temporary = self._directory / f".{user}.{os.getpid()}.json.tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(body)
+            os.replace(temporary, self._path(user))
+        except OSError as error:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise SignalError(503, "presets unavailable") from error
+
+
 class SignalConfig:
     def __init__(self, authority: PveAuthority, terminal: TerminalClient,
                  policy: VmPolicyStore, local_node: str | None,
-                 container_policy: VmPolicyStore | None = None) -> None:
+                 container_policy: VmPolicyStore | None = None,
+                 presets: PresetStore | None = None) -> None:
         self.authority = authority
         self.terminal = terminal
         self.policy = policy
         self.local_node = local_node
         self.container_policy = container_policy or policy
+        self.presets = presets
 
 
 def _read_line(connection: socket.socket) -> bytes:
@@ -394,9 +530,39 @@ def _integer(value: Any, minimum: int, maximum: int) -> int:
     return value
 
 
+def handle_preset_request(config: SignalConfig, method: str,
+                          match: re.Match[str], body: dict[str, Any]) -> dict[str, Any]:
+    """Per-user console-settings presets (list/save/delete).  Authenticated by
+    the PVE ticket only: the data belongs to the login, not to any VM."""
+    node = match.group("node")
+    if not _NODE.fullmatch(node):
+        raise SignalError(400, "invalid request")
+    if config.local_node is not None and node != config.local_node:
+        raise SignalError(404, "not found")
+    if config.presets is None:
+        raise SignalError(404, "not found")
+    if not isinstance(body, dict):
+        raise SignalError(400, "invalid request")
+    username = body.get("user")
+    ticket = body.get("ticket")
+    if not isinstance(username, str) or not isinstance(ticket, str):
+        raise SignalError(401, "authentication failure")
+    user = config.authority.authenticate(username, ticket)
+    if method == "GET":
+        return {"data": config.presets.list(user)}
+    if method == "PUT":
+        return {"data": config.presets.save(user, body.get("name"), body.get("settings"))}
+    if method == "DELETE":
+        return {"data": config.presets.delete(user, body.get("name"))}
+    raise SignalError(405, "method not allowed")
+
+
 def handle_request(config: SignalConfig, method: str, path: str,
                    body: dict[str, Any]) -> dict[str, Any]:
     """Pure request core, shared by the HTTP handler and the tests."""
+    preset_match = _PRESET_ROUTE.fullmatch(path)
+    if preset_match:
+        return handle_preset_request(config, method, preset_match, body)
     match = _ROUTE.fullmatch(path)
     if not match:
         raise SignalError(404, "not found")
@@ -580,7 +746,7 @@ class SignalHandler(http.server.BaseHTTPRequestHandler):
         if re.fullmatch(r"https://[A-Za-z0-9.\-:\[\]]{1,255}", origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-QSM-User")
         self.send_header("Access-Control-Max-Age", "600")
 
@@ -679,6 +845,9 @@ class SignalHandler(http.server.BaseHTTPRequestHandler):
     def do_PUT(self) -> None:  # noqa: N802
         self._dispatch("PUT")
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
     def log_message(self, *_args: Any) -> None:
         # The default handler writes client requests (paths, query strings) to
         # stderr; those can carry a ticket. Stay silent; failures are logged
@@ -730,6 +899,9 @@ def main(argv: list[str] | None = None) -> int:
                         default=Path("/etc/qsm-pve-direct/instances.d"))
     parser.add_argument("--container-instance-directory", type=Path,
                         default=Path("/etc/qsm-pve-direct/containers.d"))
+    # The cluster filesystem, so a user's presets reach them on any node.
+    parser.add_argument("--preset-directory", type=Path,
+                        default=Path("/etc/pve/qsm-direct-presets"))
     parser.add_argument("--local-node", default=None)
     arguments = parser.parse_args(argv)
     try:
@@ -757,12 +929,21 @@ def main(argv: list[str] | None = None) -> int:
         if key is None:
             key = custom_key if use_custom else Path("/etc/pve/local/pve-ssl.key")
 
+    # Best-effort: the directory usually exists (package/setup); create it so a
+    # fresh node serves presets.  A failure here is non-fatal — the store
+    # answers 503 until the directory is present.
+    try:
+        arguments.preset_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        pass
+
     config = SignalConfig(
         authority=PveAuthority(arguments.pve_url, arguments.ca),
         terminal=TerminalClient(arguments.terminal_socket),
         policy=VmPolicyStore(arguments.instance_directory),
         local_node=arguments.local_node,
         container_policy=ContainerPolicyStore(arguments.container_instance_directory),
+        presets=PresetStore(arguments.preset_directory),
     )
     context = _build_ssl_context(cert, key)
     server = SignalServer((endpoint.listen, endpoint.port), config, context)

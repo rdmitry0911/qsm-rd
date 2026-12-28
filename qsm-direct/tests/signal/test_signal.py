@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import select
 import shutil
@@ -19,7 +20,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 from extensions.signal.qsm_direct_signal import (  # noqa: E402
     relay, SignalServer, websocket_accept, _build_ssl_context,
-    SignalConfig, SignalError, TerminalClient, VmPolicyStore, ContainerPolicyStore, handle_request)
+    SignalConfig, SignalError, TerminalClient, VmPolicyStore, ContainerPolicyStore, PresetStore,
+    handle_request)
 
 
 class FakeAuthority:
@@ -30,6 +32,11 @@ class FakeAuthority:
     def authorize(self, username: str, ticket: str, vmid: int, privilege: str) -> str:
         self.calls.append((username, vmid, privilege))
         if ticket != "good" or (username, vmid, privilege) not in self.allow:
+            raise SignalError(401, "authentication failure")
+        return username
+
+    def authenticate(self, username: str, ticket: str) -> str:
+        if ticket != "good":
             raise SignalError(401, "authentication failure")
         return username
 
@@ -458,6 +465,97 @@ class PveAuthorityTlsTests(unittest.TestCase):
             authority = PveAuthority("https://127.0.0.1:%d" % port, root / "ca.pem")
             handshake(authority._context)
             thread.join(timeout=5)
+
+class PresetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="qsm-presets.")
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _config(self, node="lab"):
+        authority = FakeAuthority(allow=set())
+        return SignalConfig(authority, FakeTerminal(), VmPolicyStore(self.tmp), node,
+                            presets=PresetStore(self.tmp)), authority
+
+    def test_save_list_delete_round_trip_per_user(self) -> None:
+        cfg, _ = self._config()
+        url = "/nodes/lab/qsm-direct-presets"
+        settings = {"guestSize": "3840x2160", "guestHiDpi": True, "targetFps": 60}
+        saved = handle_request(cfg, "PUT", url,
+                               {"user": "u@pve", "ticket": "good", "name": "ТВ 4K", "settings": settings})
+        self.assertEqual(saved["data"]["presets"], [{"name": "ТВ 4K", "settings": settings}])
+        # A second user sees nothing of the first user's presets.
+        other = handle_request(cfg, "GET", url, {"user": "v@pve", "ticket": "good"})
+        self.assertEqual(other["data"]["presets"], [])
+        listed = handle_request(cfg, "GET", url, {"user": "u@pve", "ticket": "good"})
+        self.assertEqual(listed["data"]["presets"], [{"name": "ТВ 4K", "settings": settings}])
+        deleted = handle_request(cfg, "DELETE", url, {"user": "u@pve", "ticket": "good", "name": "ТВ 4K"})
+        self.assertEqual(deleted["data"]["presets"], [])
+
+    def test_save_overwrites_by_name_and_keeps_order(self) -> None:
+        cfg, _ = self._config()
+        url = "/nodes/lab/qsm-direct-presets"
+        for name in ("a", "b"):
+            handle_request(cfg, "PUT", url, {"user": "u@pve", "ticket": "good", "name": name, "settings": {"n": name}})
+        handle_request(cfg, "PUT", url, {"user": "u@pve", "ticket": "good", "name": "a", "settings": {"n": "a2"}})
+        listed = handle_request(cfg, "GET", url, {"user": "u@pve", "ticket": "good"})["data"]["presets"]
+        self.assertEqual([p["name"] for p in listed], ["a", "b"])
+        self.assertEqual(listed[0]["settings"], {"n": "a2"})
+
+    def test_requires_a_valid_ticket(self) -> None:
+        cfg, _ = self._config()
+        with self.assertRaises(SignalError) as raised:
+            handle_request(cfg, "GET", "/nodes/lab/qsm-direct-presets", {"user": "u@pve", "ticket": "bad"})
+        self.assertEqual(raised.exception.status, 401)
+
+    def test_rejects_bad_names_and_non_object_settings(self) -> None:
+        cfg, _ = self._config()
+        url = "/nodes/lab/qsm-direct-presets"
+        for bad in ("", "x" * 65, "a/b", "a\nb"):
+            with self.assertRaises(SignalError) as raised:
+                handle_request(cfg, "PUT", url, {"user": "u@pve", "ticket": "good", "name": bad, "settings": {}})
+            self.assertEqual(raised.exception.status, 400)
+        with self.assertRaises(SignalError) as raised:
+            handle_request(cfg, "PUT", url, {"user": "u@pve", "ticket": "good", "name": "ok", "settings": [1, 2]})
+        self.assertEqual(raised.exception.status, 400)
+
+    def test_too_many_presets_is_refused(self) -> None:
+        store = PresetStore(self.tmp)
+        for i in range(50):
+            store.save("u@pve", f"p{i}", {"i": i})
+        with self.assertRaises(SignalError) as raised:
+            store.save("u@pve", "p50", {"i": 50})
+        self.assertEqual(raised.exception.status, 409)
+        # Overwriting an existing one is still allowed at the cap.
+        self.assertEqual(len(store.save("u@pve", "p0", {"i": -1})["presets"]), 50)
+
+    def test_oversized_preset_is_refused(self) -> None:
+        store = PresetStore(self.tmp)
+        with self.assertRaises(SignalError) as raised:
+            store.save("u@pve", "big", {"blob": "x" * 9000})
+        self.assertEqual(raised.exception.status, 413)
+
+    def test_wrong_node_and_disabled_store_are_not_found(self) -> None:
+        cfg, _ = self._config()
+        with self.assertRaises(SignalError) as raised:
+            handle_request(cfg, "GET", "/nodes/other/qsm-direct-presets", {"user": "u@pve", "ticket": "good"})
+        self.assertEqual(raised.exception.status, 404)
+        disabled = SignalConfig(FakeAuthority(allow=set()), FakeTerminal(), VmPolicyStore(self.tmp), "lab")
+        with self.assertRaises(SignalError) as raised:
+            handle_request(disabled, "GET", "/nodes/lab/qsm-direct-presets", {"user": "u@pve", "ticket": "good"})
+        self.assertEqual(raised.exception.status, 404)
+
+    def test_a_hand_edited_file_never_breaks_a_client(self) -> None:
+        store = PresetStore(self.tmp)
+        store.save("u@pve", "good", {"ok": True})
+        path = self.tmp / "u@pve.json"
+        path.write_text(json.dumps({"version": 1, "presets": {
+            "good": {"ok": True}, "bad name/slash": {"x": 1}, "notdict": 5}}), encoding="utf-8")
+        listed = store.list("u@pve")["presets"]
+        self.assertEqual(listed, [{"name": "good", "settings": {"ok": True}}])
+
 
 if __name__ == "__main__":
     unittest.main()
