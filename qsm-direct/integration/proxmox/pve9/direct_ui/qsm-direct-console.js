@@ -3220,6 +3220,24 @@
         guestHiDpi: false,
         guestCursor: 'auto',
     });
+    // Read-only sample configurations for common client setups, shown in
+    // Settings beside the user's own saved presets. Each lists only the fields
+    // it changes; the rest fall to the defaults when it is applied. Bandwidth
+    // is shaped indirectly, through the guest size, the frame rate and the
+    // playout buffer (there is no bitrate field here — that is the per-guest
+    // media policy). `label` is a gettext source string, the UI translates it.
+    const BUILTIN_PRESETS = Object.freeze([
+        { id: 'tv-4k-lan', label: 'TV 4K, local network',
+            settings: { guestSize: '3840x2160', guestHiDpi: true, targetFps: 60, playoutDelayMs: 0, guestCursor: 'auto' } },
+        { id: 'tv-1080-lan', label: 'TV as a 1080p monitor, local network',
+            settings: { guestSize: '1920x1080', guestHiDpi: true, targetFps: 60, playoutDelayMs: 0, guestCursor: 'auto' } },
+        { id: 'remote-medium', label: 'Remote server, medium link',
+            settings: { guestSize: '1920x1080', guestHiDpi: false, targetFps: 30, playoutDelayMs: 150, guestCursor: 'drawn' } },
+        { id: 'laptop-window-lan', label: 'Laptop or window, local network',
+            settings: { guestSize: 'window', guestHiDpi: false, targetFps: 60, playoutDelayMs: 0, guestCursor: 'auto' } },
+        { id: 'weak-link', label: 'Weak or mobile link',
+            settings: { guestSize: '1280x720', guestHiDpi: false, targetFps: 24, playoutDelayMs: 200, guestCursor: 'local' } },
+    ]);
     // Disposable, bounded uplink samples identify frames the browser painted.
     const createVideoPresentationFeedback = channelForFeedback => {
         let previous = null, sentAt = -Infinity;
@@ -3541,51 +3559,59 @@
         if (webOS && settings.webOSDefaultsVersion !== WEBOS_DEFAULTS_VERSION) { applyWebOSDefaults(settings); }
         return settings;
     };
+    // Overlay only the valid fields of `stored` onto `settings` (mutated and
+    // returned), each checked against its own rule. Shared by the stored-
+    // settings reader and by applying a preset, so both accept exactly the
+    // same fields with the same validation.
+    const sanitizeConsoleSettings = (stored, settings) => {
+        if (!stored || typeof stored !== 'object' || Array.isArray(stored)) { return settings; }
+        for (const [name, definition] of Object.entries(CONSOLE_SETTING_SCHEMA)) {
+            const value = stored[name];
+            if (Number.isInteger(value) && value >= definition.minimum && value <= definition.maximum) {
+                settings[name] = value;
+            }
+        }
+        if (typeof stored.exactUi === 'boolean') { settings.exactUi = stored.exactUi; }
+        // Earlier versions persisted their false default with unrelated
+        // settings. A deliberate selection now has an explicit marker.
+        settings.exactUiPreferenceSet = stored.exactUiPreferenceSet === true ||
+            (!Object.hasOwn(stored, 'exactUiPreferenceSet') && stored.exactUi === true);
+        if (Object.values(KEYBOARD_PRIORITY).includes(stored.keyboardPriority)) {
+            settings.keyboardPriority = stored.keyboardPriority;
+        }
+        if (Object.values(KEY_INPUT_MODE).includes(stored.keyInputMode)) {
+            settings.keyInputMode = stored.keyInputMode;
+        }
+        if (Object.values(MOUSE_INPUT_MODE).includes(stored.mouseInputMode)) {
+            settings.mouseInputMode = stored.mouseInputMode;
+        }
+        if (Object.values(MODIFIER_SWAP).includes(stored.modifierSwap)) { settings.modifierSwap = stored.modifierSwap; }
+        if (typeof stored.microphoneDevice === 'string' && stored.microphoneDevice.length <= 256) {
+            settings.microphoneDevice = stored.microphoneDevice;
+        }
+        if (stored.webOSDefaultsVersion === WEBOS_DEFAULTS_VERSION) { settings.webOSDefaultsVersion = WEBOS_DEFAULTS_VERSION; }
+        if (GUEST_SIZES.includes(stored.guestSize)) { settings.guestSize = stored.guestSize; }
+        if (typeof stored.guestHiDpi === 'boolean') { settings.guestHiDpi = stored.guestHiDpi; }
+        if (GUEST_CURSOR_MODES.includes(stored.guestCursor)) { settings.guestCursor = stored.guestCursor; }
+        for (const name of ['hostShortcuts', 'clientShortcuts']) {
+            const rules = normalizeShortcutRules(stored[name]);
+            if (rules !== null) {
+                settings[name] = rules;
+                if (stored.modifierShortcutDefaultsVersion !== 1) {
+                    const seen = new Set(rules.map(rule => rule.shortcut));
+                    settings[name] = [...rules, ...defaultModifierShortcutRules()
+                        .filter(rule => !seen.has(rule.shortcut))].slice(0, 128);
+                }
+            }
+        }
+        return settings;
+    };
     const readStoredConsoleSettings = (storage) => {
         const settings = defaultConsoleSettings();
         try {
             if (!storage) { return settings; }
-            const stored = JSON.parse(storage.getItem(CONSOLE_SETTINGS_STORAGE_KEY) || '{}');
-            if (!stored || typeof stored !== 'object' || Array.isArray(stored)) { return settings; }
-            for (const [name, definition] of Object.entries(CONSOLE_SETTING_SCHEMA)) {
-                const value = stored[name];
-                if (Number.isInteger(value) && value >= definition.minimum && value <= definition.maximum) {
-                    settings[name] = value;
-                }
-            }
-            if (typeof stored.exactUi === 'boolean') { settings.exactUi = stored.exactUi; }
-            // Earlier versions persisted their false default with unrelated
-            // settings. A deliberate selection now has an explicit marker.
-            settings.exactUiPreferenceSet = stored.exactUiPreferenceSet === true ||
-                (!Object.hasOwn(stored, 'exactUiPreferenceSet') && stored.exactUi === true);
-            if (Object.values(KEYBOARD_PRIORITY).includes(stored.keyboardPriority)) {
-                settings.keyboardPriority = stored.keyboardPriority;
-            }
-            if (Object.values(KEY_INPUT_MODE).includes(stored.keyInputMode)) {
-                settings.keyInputMode = stored.keyInputMode;
-            }
-            if (Object.values(MOUSE_INPUT_MODE).includes(stored.mouseInputMode)) {
-                settings.mouseInputMode = stored.mouseInputMode;
-            }
-            if (Object.values(MODIFIER_SWAP).includes(stored.modifierSwap)) { settings.modifierSwap = stored.modifierSwap; }
-            if (typeof stored.microphoneDevice === 'string' && stored.microphoneDevice.length <= 256) {
-                settings.microphoneDevice = stored.microphoneDevice;
-            }
-            if (stored.webOSDefaultsVersion === WEBOS_DEFAULTS_VERSION) { settings.webOSDefaultsVersion = WEBOS_DEFAULTS_VERSION; }
-            if (GUEST_SIZES.includes(stored.guestSize)) { settings.guestSize = stored.guestSize; }
-            if (typeof stored.guestHiDpi === 'boolean') { settings.guestHiDpi = stored.guestHiDpi; }
-            if (GUEST_CURSOR_MODES.includes(stored.guestCursor)) { settings.guestCursor = stored.guestCursor; }
-            for (const name of ['hostShortcuts', 'clientShortcuts']) {
-                const rules = normalizeShortcutRules(stored[name]);
-                if (rules !== null) {
-                    settings[name] = rules;
-                    if (stored.modifierShortcutDefaultsVersion !== 1) {
-                        const seen = new Set(rules.map(rule => rule.shortcut));
-                        settings[name] = [...rules, ...defaultModifierShortcutRules()
-                            .filter(rule => !seen.has(rule.shortcut))].slice(0, 128);
-                    }
-                }
-            }
+            return sanitizeConsoleSettings(
+                JSON.parse(storage.getItem(CONSOLE_SETTINGS_STORAGE_KEY) || '{}'), settings);
         } catch (_error) { /* A disabled/private localStorage uses defaults. */ }
         return settings;
     };
@@ -5922,6 +5948,46 @@
         closeSettings.type = 'button';
         closeSettings.textContent = gettext('Close');
         closeSettings.style.cssText = 'padding:4px 9px;cursor:pointer';
+        // Client configurations ("presets"): a named snapshot of every console
+        // setting, for a TV on the LAN, a laptop, a remote link, and so on. The
+        // samples apply in any console; saving and the server list need the
+        // signalling service (the standalone console), not the embedded viewer.
+        const presetsTitle = document.createElement('div');
+        presetsTitle.textContent = gettext('Client configurations');
+        presetsTitle.style.cssText = 'font-weight:600;margin:14px 0 6px';
+        const presetsHint = document.createElement('p');
+        presetsHint.style.cssText = 'margin:0 0 8px;color:#cbd5e1;line-height:1.35';
+        presetsHint.textContent = gettext('Load a saved set of console settings, or save the current ones. Your saved configurations are kept on the server and follow your login to any device.');
+        const presetsRow = document.createElement('div');
+        presetsRow.style.cssText = 'display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center';
+        const presetsSelect = document.createElement('select');
+        presetsSelect.id = 'qsm-direct-presets';
+        presetsSelect.setAttribute('aria-label', gettext('Client configurations'));
+        presetsSelect.style.cssText = 'width:100%;box-sizing:border-box;padding:4px 6px';
+        const presetsLoad = document.createElement('button');
+        presetsLoad.type = 'button';
+        presetsLoad.textContent = gettext('Load');
+        presetsLoad.style.cssText = 'padding:4px 9px;cursor:pointer';
+        const presetsDelete = document.createElement('button');
+        presetsDelete.type = 'button';
+        presetsDelete.textContent = gettext('Delete');
+        presetsDelete.style.cssText = 'padding:4px 9px;cursor:pointer';
+        presetsRow.append(presetsSelect, presetsLoad, presetsDelete);
+        const presetsSaveRow = document.createElement('div');
+        presetsSaveRow.style.cssText = 'display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center;margin-top:8px';
+        const presetsName = document.createElement('input');
+        presetsName.type = 'text';
+        presetsName.maxLength = 64;
+        presetsName.placeholder = gettext('Name for the current settings');
+        presetsName.style.cssText = 'width:100%;box-sizing:border-box;padding:4px 6px';
+        const presetsSave = document.createElement('button');
+        presetsSave.type = 'button';
+        presetsSave.textContent = gettext('Save current');
+        presetsSave.style.cssText = 'padding:4px 9px;cursor:pointer';
+        presetsSaveRow.append(presetsName, presetsSave);
+        const presetsStatus = document.createElement('p');
+        presetsStatus.setAttribute('role', 'status');
+        presetsStatus.style.cssText = 'margin:6px 0 0;color:#cbd5e1;line-height:1.35';
         const settingsHeader = document.createElement('div');
         settingsHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px';
         settingsHeader.append(settingsTitle, closeSettings);
@@ -5930,7 +5996,8 @@
         // encoder policy and gesture preferences. Guest first alone cannot
         // acquire the browser's fullscreen keyboard permission.
         settingsPanel.append(settingsHeader, keyboardCaptureActions, keyboardCaptureStatus,
-            settingsHint, keyboardPolicyTitle, keyboardPolicyForm, shortcutEditor, keyboardPolicyHint, keyInputModeHint,
+            settingsHint, presetsTitle, presetsHint, presetsRow, presetsSaveRow, presetsStatus,
+            keyboardPolicyTitle, keyboardPolicyForm, shortcutEditor, keyboardPolicyHint, keyInputModeHint,
             mouseInputModeHint, specialKeys, keyboardUnavailableHint,
             mediaPolicyTitle, mediaPolicyHint, mediaPolicyForm, saveMediaPolicy, gesturesTitle, gesturesHint,
             gesturesForm, resetGestures, guestSizeForm, guestHiDpiLabel, guestSizeHint, guestCursorForm, guestCursorHint, exactUiLabel, exactUiStatus, exactUiHint,
@@ -6873,6 +6940,7 @@
                 captureKeyboardSettings.focus({ preventScroll: true });
                 revealToolbar();
                 loadVmMediaPolicy();
+                loadServerPresets();
             } else {
                 if (wasOpen) { video.focus({ preventScroll: true }); }
                 hideToolbarSoon();
@@ -6972,6 +7040,135 @@
             applyConsoleSettings();
             if (`${settings.guestSize}/${settings.guestHiDpi}` !== guestSize) { resizeConsole(true); }
         });
+        // Client configurations ("presets"). A preset is a snapshot of every
+        // console setting; applying one runs it through the same per-field
+        // validation as the stored settings, so a bad field cannot slip in.
+        const captureCurrentSettings = () => JSON.parse(JSON.stringify(settings));
+        const applyPresetSettings = (stored) => {
+            releaseHeldInput();
+            const shape = `${settings.guestSize}/${settings.guestHiDpi}`;
+            Object.assign(settings, sanitizeConsoleSettings(stored, defaultConsoleSettings()));
+            clearShortcutEdit();
+            for (const [name, input] of settingInputs) { input.value = String(settings[name]); }
+            keyboardPriorityInput.value = settings.keyboardPriority;
+            keyInputModeInput.value = settings.keyInputMode;
+            guestSizeInput.value = settings.guestSize;
+            guestHiDpiInput.checked = settings.guestHiDpi;
+            guestCursorInput.value = settings.guestCursor;
+            if (settings.guestCursor === 'picture') { cursorPictureTrial.forget(); }
+            describeGuestCursor();
+            placeGuestCursor();
+            applyConsoleSettings();
+            if (`${settings.guestSize}/${settings.guestHiDpi}` !== shape) { resizeConsole(true); }
+        };
+        // Saved presets ride the signalling service; the embedded viewer has no
+        // such endpoint, so there only the read-only samples are offered.
+        const serverPresetsAvailable = () => !VIEWER;
+        const presetsUrl = () => `/nodes/${encodeURIComponent(node)}/qsm-direct-presets`;
+        let serverPresets = [];
+        const setPresetsStatus = (text) => { presetsStatus.textContent = text || ''; };
+        const updatePresetControls = () => {
+            const available = serverPresetsAvailable();
+            presetsName.disabled = !available;
+            presetsSave.disabled = !available;
+            presetsDelete.disabled = !available || !presetsSelect.value.startsWith('server:');
+        };
+        const renderPresetOptions = () => {
+            const chosen = presetsSelect.value;
+            presetsSelect.replaceChildren();
+            const samples = document.createElement('optgroup');
+            samples.label = gettext('Samples');
+            for (const preset of BUILTIN_PRESETS) {
+                const option = document.createElement('option');
+                option.value = `builtin:${preset.id}`;
+                option.textContent = gettext(preset.label);
+                samples.append(option);
+            }
+            presetsSelect.append(samples);
+            if (serverPresets.length) {
+                const saved = document.createElement('optgroup');
+                saved.label = gettext('Saved');
+                for (const preset of serverPresets) {
+                    const option = document.createElement('option');
+                    option.value = `server:${preset.name}`;
+                    option.textContent = preset.name;
+                    saved.append(option);
+                }
+                presetsSelect.append(saved);
+            }
+            if (chosen && [...presetsSelect.options].some(option => option.value === chosen)) {
+                presetsSelect.value = chosen;
+            }
+            updatePresetControls();
+        };
+        const selectedPresetSettings = () => {
+            const value = presetsSelect.value;
+            if (value.startsWith('builtin:')) {
+                return (BUILTIN_PRESETS.find(preset => `builtin:${preset.id}` === value) || {}).settings || null;
+            }
+            if (value.startsWith('server:')) {
+                const name = value.slice('server:'.length);
+                return (serverPresets.find(preset => preset.name === name) || {}).settings || null;
+            }
+            return null;
+        };
+        const loadServerPresets = async () => {
+            if (!serverPresetsAvailable()) { serverPresets = []; renderPresetOptions(); return; }
+            try {
+                const data = await signalRequest('GET', presetsUrl());
+                serverPresets = Array.isArray(data?.presets)
+                    ? data.presets.filter(preset => preset && typeof preset.name === 'string'
+                        && preset.settings && typeof preset.settings === 'object')
+                    : [];
+            } catch (_error) {
+                serverPresets = [];
+            }
+            renderPresetOptions();
+        };
+        presetsSelect.addEventListener('change', updatePresetControls);
+        presetsLoad.addEventListener('click', () => {
+            const stored = selectedPresetSettings();
+            if (!stored) { return; }
+            applyPresetSettings(stored);
+            setPresetsStatus(gettext('Configuration applied.'));
+        });
+        presetsSave.addEventListener('click', async () => {
+            if (!serverPresetsAvailable()) { return; }
+            const name = presetsName.value.trim();
+            if (!name) { setPresetsStatus(gettext('Enter a name for the configuration.')); return; }
+            presetsSave.disabled = true;
+            try {
+                const data = await signalRequest('PUT', presetsUrl(), { name, settings: captureCurrentSettings() });
+                if (Array.isArray(data?.presets)) { serverPresets = data.presets; }
+                presetsName.value = '';
+                renderPresetOptions();
+                if ([...presetsSelect.options].some(option => option.value === `server:${name}`)) {
+                    presetsSelect.value = `server:${name}`;
+                }
+                setPresetsStatus(gettext('Configuration saved.'));
+            } catch (_error) {
+                setPresetsStatus(gettext('Could not save the configuration.'));
+            } finally {
+                updatePresetControls();
+            }
+        });
+        presetsDelete.addEventListener('click', async () => {
+            const value = presetsSelect.value;
+            if (!serverPresetsAvailable() || !value.startsWith('server:')) { return; }
+            const name = value.slice('server:'.length);
+            presetsDelete.disabled = true;
+            try {
+                const data = await signalRequest('DELETE', presetsUrl(), { name });
+                if (Array.isArray(data?.presets)) { serverPresets = data.presets; }
+                renderPresetOptions();
+                setPresetsStatus(gettext('Configuration deleted.'));
+            } catch (_error) {
+                setPresetsStatus(gettext('Could not delete the configuration.'));
+            } finally {
+                updatePresetControls();
+            }
+        });
+        renderPresetOptions();
         settingsButton.addEventListener('click', () => setSettingsPanelOpen(!settingsPanelOpen));
         closeSettings.addEventListener('click', () => setSettingsPanelOpen(false));
         const vmMediaPolicyUrl = () => `/nodes/${encodeURIComponent(node)}/${guestKind}/${encodeURIComponent(vmid)}/qsm-direct-settings`;
