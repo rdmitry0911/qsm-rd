@@ -1197,6 +1197,26 @@
           "sha256": "7e2561593eb0f53034a5206d5db2a257d6053d88c2abc175a3e04aac8eb70539"
         }
       ]
+    },
+    {
+      "tag": "v0.4.0-companion-20261229-qdev-host-0.6.9",
+      "source_commit": "24436caa56a4aa631d3f0ff0708c2ba0b397dc12",
+      "assets": [
+        {
+          "filename": "qdev-host-pve_0.6.9_all.deb",
+          "package": "qdev-host-pve",
+          "version": "0.6.9",
+          "architecture": "all",
+          "sha256": "d0705cf3b48f52faaa2c4b63a51e996674b771d63d9f286da35a1112d1ff5acf"
+        },
+        {
+          "filename": "qdev-host_0.6.9_amd64.deb",
+          "package": "qdev-host",
+          "version": "0.6.9",
+          "architecture": "amd64",
+          "sha256": "4631cd1bf9d26dd12d8690ee456ecc62aecc9bb7825c57172d80940c713009dd"
+        }
+      ]
     }
   ]
 }
